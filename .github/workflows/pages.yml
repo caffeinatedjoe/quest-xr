@@ -1,0 +1,54 @@
+name: Deploy Pages (root game + IWSDK next)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: iwsdk/package-lock.json
+      - name: Typecheck, test and build the IWSDK port
+        working-directory: iwsdk
+        run: |
+          npm ci
+          npm run typecheck
+          node test/quidditch-test.mjs
+          npm run build
+      - name: Assemble site
+        run: |
+          mkdir -p _site/next
+          for f in index.html style.css *.js README.md; do
+            [ -f "$f" ] && cp "$f" _site/
+          done
+          cp -r iwsdk/dist/. _site/next/
+          ls -la _site _site/next
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

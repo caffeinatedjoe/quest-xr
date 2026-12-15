@@ -1,0 +1,26 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" href="data:," />
+    <title>VR Quidditch — Catch the Snitch</title>
+    <style>
+      html, body { margin: 0; height: 100%; overflow: hidden; background: #101418; color: #f2f4f6; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+      #hud-ui { position: fixed; top: 16px; left: 20px; z-index: 10; max-width: min(520px, calc(100vw - 40px)); }
+      #hud-ui h1 { font-size: 20px; font-weight: 600; margin: 0 0 8px; }
+      #hud-ui p { font-size: 14px; line-height: 1.45; color: #c9d1d9; margin: 0 0 12px; }
+      #enter-xr { font-size: 15px; font-weight: 600; padding: 10px 18px; border: 0; border-radius: 8px; background: #ffd777; color: #101418; cursor: pointer; }
+      canvas { display: block; }
+    </style>
+  </head>
+  <body style="margin: 0">
+    <div id="scene-container"></div>
+    <div id="hud-ui">
+      <h1>VR Quidditch</h1>
+      <p>You start standing still: grab the broom in VR (squeeze, or make a fist), or press a movement key (WASD, arrows, Space) on desktop. Mouse look alone does not move you.</p>
+      <button id="enter-xr" type="button">Enter VR</button>
+    </div>
+    <script type="module" src="./src/index.ts"></script>
+  </body>
+</html>
