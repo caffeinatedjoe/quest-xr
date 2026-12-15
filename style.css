@@ -1,0 +1,35 @@
+html,
+body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  background: #101418;
+  color: #f2f4f6;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+h1 {
+  position: fixed;
+  top: 16px;
+  left: 20px;
+  z-index: 10;
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+}
+
+#status {
+  position: fixed;
+  top: 48px;
+  left: 20px;
+  z-index: 10;
+  max-width: min(520px, calc(100vw - 40px));
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.45;
+  color: #c9d1d9;
+}
+
+canvas {
+  display: block;
+}
