@@ -10,12 +10,18 @@
 
 import * as THREE from 'three';
 import { VRButton } from 'three/addons/webxr/VRButton.js';
-import { XRControllerModelFactory } from 'three/addons/webxr/XRControllerModelFactory.js';
+import { XRHandModelFactory } from 'three/addons/webxr/XRHandModelFactory.js';
 import {
-  MAX_SPEED, CRUISE_SPEED, SPEED_SMOOTHNESS, TURN_SMOOTHNESS,
-  pitchFromDir, yawRightFromDir, pitchDiffDeg, turnDiffDeg, turnRate,
-  throttleSpeed, smooth, flightVelocity, applySoftBounds,
+  MAX_SPEED, SPEED_SMOOTHNESS, TURN_SMOOTHNESS, INPUT_SMOOTHNESS,
+  pitchFromDir, yawRightFromDir, pitchDiffDeg, turnDiffDeg, pointingTurnRate,
+  pushSpeed, smooth, flightVelocity, applySoftBounds,
+  nextGrabLatched, isDesktopMovementCode, stepDesktopThrottle,
 } from './flight.js';
+import { classifyHandGesture, createGestureDebouncer } from './hand-gesture.js';
+import {
+  HAND_PROFILE_PATH, HAND_MESH_TIMEOUT_SEC, createHandMaterial,
+  applyHandMaterial, createFallbackHand, createGripHand, FALLBACK_JOINTS,
+} from './hands.js';
 import {
   createSnitchAI, stepSnitch, respawnSnitch, createRng,
 } from './snitch-ai.js';
@@ -47,10 +53,12 @@ camera.position.set(0, 1.6, 0);
 
 // Player rig: everything player-mounted (camera, controller grips) hangs
 // off this. Only rig.rotation.y and rig.position ever change in flight.
-// Starts airborne (rig y=2, so the desktop head at rig+1.6 m sits at
-// 3.6 m) instead of at y=0 where the soft floor clamp would snap it up.
+// Starts standing on the pitch at ground level near midfield (rig y=0,
+// so the head at rig+1.6 m is at standing eye height). Stationary
+// until the broom is grabbed in VR, or a movement key is pressed on
+// desktop — there is no auto-cruise.
 const rig = new THREE.Group();
-rig.position.set(0, 2, 20);
+rig.position.set(0, 0, 0);
 rig.add(camera);
 scene.add(rig);
 
@@ -77,7 +85,7 @@ snitchVisual.group.position.set(snitch.pos.x, snitch.pos.y, snitch.pos.z);
 
 // --- Panels ---------------------------------------------------------------
 const startPanel = createStartPanel();
-startPanel.position.set(0, 2.4, 15.5);
+startPanel.position.set(0, 1.7, -4.5);
 scene.add(startPanel);
 
 const caughtPanel = createCaughtPanel();
@@ -131,31 +139,77 @@ blobShadow.rotation.x = -Math.PI / 2;
 blobShadow.position.y = 0.03;
 scene.add(blobShadow);
 
-// --- Controllers -----------------------------------------------------------
+// --- Controllers + tracked hands -------------------------------------------
+// Both are parented to the rig (the standard dolly pattern), NOT to the
+// camera: WebXRManager writes their LOCAL matrix straight from the
+// reference-space pose, and the XR camera is itself a child of the rig,
+// so camera-parenting would multiply in the head pose and put the hands
+// in the wrong place. Hand joints are children of the hand group with
+// the same reference-space-as-local matrices, so reading them in world
+// space (getWorldPosition) is equally correct under the rig.
 const controllers = [];
 const grips = [];
+const hands = [];
 const squeezes = [false, false];
 const selects = [false, false];
-const modelFactory = new XRControllerModelFactory();
+// Per-index input mode: 'controller' (grip squeeze/trigger) or 'hand'
+// (tracked-hand fist). Set from the connected input source.
+const inputModes = ['controller', 'controller'];
+const handMaterial = createHandMaterial();
+const handMeshLoaded = [false, false];
+const handConnectedAt = [-1e9, -1e9];
+const handFallbacks = [];
+const handGestureDebouncers = [createGestureDebouncer(), createGestureDebouncer()];
+const handStableGesture = ['unknown', 'unknown'];
 for (let i = 0; i < 2; i++) {
-  // Parent controllers/grips to the rig (the standard dolly pattern), NOT
-  // to the camera: WebXRManager writes their LOCAL matrix straight from
-  // the reference-space pose, and the XR camera is itself a child of the
-  // rig, so camera-parenting would multiply in the head pose and put the
-  // hands in the wrong place.
   const controller = renderer.xr.getController(i);
   rig.add(controller);
   const grip = renderer.xr.getControllerGrip(i);
   rig.add(grip);
-  const model = modelFactory.createControllerModel(grip);
-  grip.add(model);
+  // Stylized translucent grip hand; the physical controller model is
+  // not shown (the grip hand replaces it).
+  const gripSide = i === 0 ? 'left' : 'right';
+  grip.add(createGripHand(gripSide, handMaterial));
+  // Tracked-hand skinned mesh ('mesh' profile) with the shared
+  // translucent material swapped in on load.
+  const hand = renderer.xr.getHand(i);
+  rig.add(hand);
+  const handFactory = new XRHandModelFactory(null, (object) => {
+    applyHandMaterial(object, handMaterial);
+    handMeshLoaded[i] = true;
+  });
+  handFactory.setPath(HAND_PROFILE_PATH);
+  hand.add(handFactory.createHandModel(hand, 'mesh'));
+  const fallback = createFallbackHand(handMaterial);
+  fallback.group.visible = false;
+  rig.add(fallback.group);
+  handFallbacks.push(fallback);
   controllers.push(controller);
   grips.push(grip);
+  hands.push(hand);
   controller.addEventListener('squeezestart', () => { squeezes[i] = true; });
   controller.addEventListener('squeezeend', () => { squeezes[i] = false; });
   controller.addEventListener('selectstart', () => { selects[i] = true; });
   controller.addEventListener('selectend', () => { selects[i] = false; });
-  controller.addEventListener('connected', () => { audio.ensure(); });
+  controller.addEventListener('connected', (ev) => {
+    audio.ensure();
+    inputModes[i] = ev.data && ev.data.hand ? 'hand' : 'controller';
+  });
+  grip.addEventListener('connected', (ev) => {
+    if (!ev.data || !ev.data.hand) inputModes[i] = 'controller';
+  });
+  hand.addEventListener('connected', (ev) => {
+    if (ev.data && ev.data.hand) {
+      inputModes[i] = 'hand';
+      handConnectedAt[i] = simTime;
+    }
+  });
+  hand.addEventListener('disconnected', () => {
+    handGestureDebouncers[i].reset();
+    handStableGesture[i] = 'unknown';
+    handMeshLoaded[i] = false;
+    handConnectedAt[i] = -1e9;
+  });
 }
 
 // --- Audio + best time -----------------------------------------------------
@@ -185,7 +239,7 @@ if (viewMode) {
     'Desktop preview (?view=' + viewMode + '). VR needs the Quest browser: open the HTTPS link and tap Enter VR.';
 } else {
   statusEl.textContent =
-    'Desktop: WASD + mouse fly, Space boosts, click to lock the mouse. ' +
+    'You start standing still: grab the broom in VR, or press a movement key (WASD, arrows, Space) on desktop. Mouse look alone does not move you. ' +
     'VR needs the Quest browser — open the HTTPS link on your Quest 2 and tap Enter VR.';
 }
 renderer.xr.addEventListener('sessionstart', () => {
@@ -193,17 +247,38 @@ renderer.xr.addEventListener('sessionstart', () => {
   audio.startBuzz();
   startPanel.visible = false;
   roundStart = simTime;
+  // Entering VR starts stationary: nothing moves until the first grab.
+  speedSmooth = 0;
+  turnSmooth = 0;
+  held = false;
+  steeringHand = -1;
+  grabbingHands[0] = false;
+  grabbingHands[1] = false;
+  smYawOffsetDeg = 0;
+  smPitchOffsetDeg = 0;
+  smPushM = 0;
 });
 renderer.xr.addEventListener('sessionend', () => {
   audio.stopBuzz();
+  held = false;
+  steeringHand = -1;
+  grabbingHands[0] = false;
+  grabbingHands[1] = false;
+  squeezes[0] = false;
+  squeezes[1] = false;
+  selects[0] = false;
+  selects[1] = false;
+  for (const d of handGestureDebouncers) d.reset();
 });
 
 // --- Desktop input -----------------------------------------------------------
 const keys = new Set();
 let dragging = false;
 let lastPointer = { x: 0, y: 0 };
+let desktopStarted = false;
 window.addEventListener('keydown', (ev) => {
   keys.add(ev.code);
+  if (isDesktopMovementCode(ev.code)) desktopStarted = true;
   if (ev.code === 'Space') ev.preventDefault();
   audio.ensure();
 });
@@ -219,7 +294,9 @@ renderer.domElement.addEventListener('pointerdown', (ev) => {
 });
 window.addEventListener('pointerup', () => { dragging = false; });
 let desktopPitchDeg = 0; // from mouse look; positive = looking up = climb
-let desktopThrottle = CRUISE_SPEED;
+// 0 at load: nothing moves until the first movement-key press. Mouse
+// look may rotate the view before that, but never translates.
+let desktopThrottle = 0;
 window.addEventListener('mousemove', (ev) => {
   if (viewMode || renderer.xr.isPresenting) return;
   const locked = document.pointerLockElement === renderer.domElement;
@@ -285,9 +362,15 @@ let speedSmooth = 0;
 let turnSmooth = 0; // deg/s, positive = right
 let held = false; // broom grabbed (VR). Desktop holds it implicitly.
 const grabbingHands = [false, false];
+// Point-to-steer: the FIRST hand to grab steers; a second grabbing hand
+// is ignored for steering. -1 = nobody steering.
+let steeringHand = -1;
 let neutralPitchDeg = 0;
-let neutralRelYawDeg = 0;
-let frontHand = -1;
+let neutralRelYawDeg = 0; // hand yaw minus rig heading, recorded at grab
+// Smoothed raw steering inputs (150 ms exponential, before deadzones).
+let smYawOffsetDeg = 0;
+let smPitchOffsetDeg = 0;
+let smPushM = 0;
 let broomParked = false; // released broom left floating where it was dropped
 let hasGrabbed = false;
 
@@ -299,22 +382,38 @@ const tmpDir = new THREE.Vector3();
 const tmpQuat = new THREE.Quaternion();
 const dummy = new THREE.Object3D();
 const broomDirV = new THREE.Vector3(0, 0, -1);
-// Head position at grab in RIG space (camera.position, since the camera's
-// parent is the rig). Lean is the rig-space X offset from this point, so
-// it stays correct however far the rig itself has moved or yawed since.
-const headAtGrabRig = new THREE.Vector3();
+// Steering hand position at grab in RIG space (world position converted
+// into the rig's local space). Push is the displacement from this point
+// along the rig forward (-Z local), so rig motion itself never counts
+// as pushing; only moving the hand relative to your body does.
+const steeringGrabRigPos = new THREE.Vector3();
 const plainPos = { x: 0, y: 0, z: 0 };
 const plainVel = { x: 0, y: 0, z: 0 };
 const plainFwd = { x: 0, y: 0, z: -1 };
 const plainDir = { x: 0, y: 0, z: -1 };
-const plainHead = { x: 0, y: 3.6, z: 20 };
+const plainHead = { x: 0, y: 1.6, z: 0 };
 // Active-camera forward/up as plain numbers for the audio listener. No
 // per-frame allocation: refilled from the same preallocated temps.
 const plainCamFwd = { x: 0, y: 0, z: -1 };
 const plainCamUp = { x: 0, y: 1, z: 0 };
 const catchPos = new THREE.Vector3();
 const gripPos = [new THREE.Vector3(), new THREE.Vector3()];
-const RIG_BOUNDS = { minY: 0.3, maxY: 26 };
+// Tracked-hand wrist world positions (the hand-mode grab/catch point).
+const wristPos = [new THREE.Vector3(), new THREE.Vector3()];
+// Per-index steering source position in world space: grip position in
+// controller mode, wrist position in hand mode. Refreshed every frame.
+const sourcePos = [new THREE.Vector3(), new THREE.Vector3()];
+// Plain {x,y,z} joint positions per hand for the pure gesture module,
+// plus rig-space Vector3s for the capsule fallback. Preallocated.
+const plainJoints = [{}, {}];
+const rigJoints = [{}, {}];
+for (let i = 0; i < 2; i++) {
+  for (const name of FALLBACK_JOINTS) {
+    plainJoints[i][name] = { x: 0, y: 0, z: 0 };
+    rigJoints[i][name] = new THREE.Vector3();
+  }
+}
+const RIG_BOUNDS = { minY: 0, maxY: 26 };
 
 function triggerValue(i) {
   const src = controllers[i].inputSource;
@@ -346,48 +445,96 @@ function distanceToHandle(p) {
   return Math.hypot(p.x - qx, p.y - qy, p.z - qz);
 }
 
-// Front hand = grabbing hand farther forward along the rig forward.
-// Callers must have gripPos[] current (world) and plainFwd set for this frame.
-function computeFrontHand() {
-  if (grabbingHands[0] && grabbingHands[1]) {
-    const d0 = gripPos[0].x * plainFwd.x + gripPos[0].z * plainFwd.z;
-    const d1 = gripPos[1].x * plainFwd.x + gripPos[1].z * plainFwd.z;
-    frontHand = d1 > d0 ? 1 : 0;
+// Pointing direction (world, normalised) of hand i. Controller mode:
+// -Z of the grip space. Tracked hand: wrist -> middle-finger proximal
+// (knuckle) joint — chosen because that segment keeps pointing along
+// the hand's extension direction even with the fingers curled into a
+// fist (the fingertip direction would swing as the fist closes).
+// plainJoints[i] must be current in hand mode. Falls back to rig
+// forward when degenerate. Writes into `out` and returns it.
+function pointingDir(i, out) {
+  if (inputModes[i] === 'hand') {
+    const w = plainJoints[i]['wrist'];
+    const m = plainJoints[i]['middle-finger-phalanx-proximal'];
+    out.set(m.x - w.x, m.y - w.y, m.z - w.z);
+    if (out.lengthSq() < 1e-10) {
+      const idx = plainJoints[i]['index-finger-phalanx-proximal'];
+      out.set(idx.x - w.x, idx.y - w.y, idx.z - w.z);
+    }
   } else {
-    frontHand = grabbingHands[0] ? 0 : 1;
-  }
-  return frontHand;
-}
-
-// Hand-derived broom direction (world, normalised) for the current grab:
-// rear hand -> front hand with two hands, else the gripping controller's
-// forward (-Z of grip space). Falls back to the rig forward if degenerate.
-// Writes into `out` and returns it. gripPos[] must be current.
-function handDerivedDir(out) {
-  if (grabbingHands[0] && grabbingHands[1]) {
-    const fh = computeFrontHand();
-    out.copy(gripPos[fh]).sub(gripPos[1 - fh]);
-    if (out.lengthSq() < 1e-6) out.set(plainFwd.x, 0, plainFwd.z);
-  } else {
-    const fh = computeFrontHand();
-    grips[fh].getWorldDirection(out); // +Z of grip space; nose is -Z
+    grips[i].getWorldDirection(out); // +Z of grip space; pointing is -Z
     out.multiplyScalar(-1);
-    if (out.lengthSq() < 1e-6) out.set(plainFwd.x, 0, plainFwd.z);
   }
+  if (out.lengthSq() < 1e-10) out.set(plainFwd.x, 0, plainFwd.z);
   out.normalize();
   return out;
 }
 
-// Record the neutral flight pose from the HAND-derived direction at the
-// moment of the grab (or grab-composition change) — not from broomDirV,
-// which is still the broom mesh's resting/smoothed orientation then and
-// would make the neutral a jump away from the actual grab pose.
-function recordNeutral(dir) {
-  plainDir.x = dir.x; plainDir.y = dir.y; plainDir.z = dir.z;
+// Capture the neutral steering pose when hand i becomes the steering
+// hand (first grab, or promotion when the previous steering hand let
+// go while the other still holds): neutral pitch, neutral yaw relative
+// to the current rig heading, and the hand's rig-space grab position
+// for push-to-speed. Smoothed inputs restart at zero so the capture
+// itself never steers. Callers must have sourcePos[]/plainJoints[]
+// current and plainFwd set for this frame.
+function captureSteering(i) {
+  steeringHand = i;
+  pointingDir(i, tmpDir);
+  plainDir.x = tmpDir.x; plainDir.y = tmpDir.y; plainDir.z = tmpDir.z;
   neutralPitchDeg = pitchFromDir(plainDir);
   const heading = yawRightFromDir(plainFwd);
   neutralRelYawDeg = ((yawRightFromDir(plainDir) - heading + 540) % 360) - 180;
-  headAtGrabRig.set(camera.position.x, camera.position.y, camera.position.z);
+  tmpA.copy(sourcePos[i]);
+  rig.worldToLocal(tmpA);
+  steeringGrabRigPos.copy(tmpA);
+  smYawOffsetDeg = 0;
+  smPitchOffsetDeg = 0;
+  smPushM = 0;
+}
+
+// Refresh tracked-hand joint positions (world) for hand i into
+// plainJoints[i], plus wristPos. Returns false when the hand has no
+// usable joints this frame.
+function refreshHandJoints(i) {
+  const joints = hands[i].joints;
+  const wristJoint = joints && joints['wrist'];
+  if (!wristJoint || !wristJoint.visible) return false;
+  let any = false;
+  for (const name of FALLBACK_JOINTS) {
+    const j = joints[name];
+    if (j && j.visible) {
+      j.getWorldPosition(tmpC);
+      const p = plainJoints[i][name];
+      p.x = tmpC.x; p.y = tmpC.y; p.z = tmpC.z;
+      any = true;
+    }
+  }
+  if (any) wristPos[i].set(
+    plainJoints[i]['wrist'].x, plainJoints[i]['wrist'].y, plainJoints[i]['wrist'].z
+  );
+  return any;
+}
+
+// Show/update the capsule fallback for hand i: needed in hand mode
+// when the skinned mesh never arrived (load failure). Positions are
+// converted world -> rig space because the fallback group hangs off
+// the rig, like the joints themselves.
+function updateHandFallback(i) {
+  const show =
+    inputModes[i] === 'hand' && hands[i].visible && !handMeshLoaded[i] &&
+    simTime - handConnectedAt[i] > HAND_MESH_TIMEOUT_SEC;
+  const fb = handFallbacks[i];
+  if (!show) {
+    fb.group.visible = false;
+    return;
+  }
+  for (const name of FALLBACK_JOINTS) {
+    const p = plainJoints[i][name];
+    const v = rigJoints[i][name];
+    v.set(p.x, p.y, p.z);
+    rig.worldToLocal(v);
+  }
+  fb.update(rigJoints[i]);
 }
 
 function onCatch() {
@@ -449,18 +596,49 @@ function update(dt) {
     // Screenshot placement: hold still; the snitch is parked (see below).
     targetSpeed = 0;
   } else if (presenting) {
-    // Grip world positions for both hands.
-    for (let i = 0; i < 2; i++) grips[i].getWorldPosition(gripPos[i]);
+    // Per-hand world positions and grab inputs. Controllers grab by
+    // squeezing near the handle; tracked hands grab by holding a fist
+    // (debounced ~100 ms) with the wrist near the handle. The 0.4 m
+    // proximity check applies only to the initial grab: once latched,
+    // a hand stays grabbed until the squeeze ends / the hand opens,
+    // even if pushing the steering hand forward drifts it past 0.4 m.
+    const intentGrab = [false, false];
+    const nearHandle = [false, false];
+    for (let i = 0; i < 2; i++) {
+      grips[i].getWorldPosition(gripPos[i]);
+      let gestureHeld = false;
+      if (inputModes[i] === 'hand') {
+        if (refreshHandJoints(i)) {
+          const rawState = classifyHandGesture(plainJoints[i]).state;
+          handStableGesture[i] = handGestureDebouncers[i].update(rawState, dt);
+        }
+        gestureHeld = handStableGesture[i] === 'fist';
+        sourcePos[i].copy(wristPos[i]);
+      } else {
+        handStableGesture[i] = 'unknown';
+        sourcePos[i].copy(gripPos[i]);
+      }
+      updateHandFallback(i);
+      intentGrab[i] = inputModes[i] === 'hand' ? gestureHeld : squeezes[i];
+      nearHandle[i] = distanceToHandle(sourcePos[i]) < 0.4;
+    }
+    const latchedGrab = [false, false];
+    for (let i = 0; i < 2; i++) {
+      latchedGrab[i] = nextGrabLatched(grabbingHands[i], intentGrab[i], nearHandle[i]);
+    }
 
-    // Grab: squeeze while a hand is near the handle. While held, a second
-    // hand squeezing near the handle joins the grab; releasing one of two
-    // hands keeps holding with the remaining hand; releasing all hovers.
-    // Any change of grab composition re-records the neutral from the new
-    // hand-derived direction, so the switch causes no jump.
+    // Grab state machine (point-to-steer, one steering hand): the first
+    // hand to grab captures neutral + push origin and steers. A second
+    // hand may hold on but is ignored for steering. If the steering
+    // hand lets go while the other still holds, the other is promoted
+    // and re-captures neutral, so the switch causes no jump. Releasing
+    // every hand hovers (targets stay 0; speedSmooth decays smoothly).
     if (!held) {
+      let first = -1;
       for (let i = 0; i < 2; i++) {
-        if (squeezes[i] && distanceToHandle(gripPos[i]) < 0.4 && !grabbingHands[i]) {
+        if (latchedGrab[i] && !grabbingHands[i]) {
           grabbingHands[i] = true;
+          if (first < 0) first = i;
         }
       }
       if (grabbingHands[0] || grabbingHands[1]) {
@@ -468,42 +646,33 @@ function update(dt) {
         hasGrabbed = true;
         broomParked = false;
         startPanel.visible = false;
-        handDerivedDir(tmpDir);
-        recordNeutral(tmpDir);
+        captureSteering(first < 0 ? (grabbingHands[0] ? 0 : 1) : first);
       }
     } else {
-      let joined = false;
-      let left = false;
+      let steeringReleased = false;
       for (let i = 0; i < 2; i++) {
-        if (grabbingHands[i] && !squeezes[i]) {
-          grabbingHands[i] = false;
-          left = true;
-        } else if (!grabbingHands[i] && squeezes[i] && distanceToHandle(gripPos[i]) < 0.4) {
-          grabbingHands[i] = true;
-          joined = true;
+        const wasGrabbing = grabbingHands[i];
+        grabbingHands[i] = latchedGrab[i];
+        if (wasGrabbing && !latchedGrab[i] && i === steeringHand) {
+          steeringReleased = true;
         }
+        // A hand that was not grabbing joins only via the initial
+        // proximity check inside nextGrabLatched (passenger, never steers).
       }
       if (!grabbingHands[0] && !grabbingHands[1]) {
         held = false;
+        steeringHand = -1;
         broomParked = true;
-      } else if (joined || left) {
-        // One hand joining a one-hand grab, or one of two hands letting
-        // go: re-record neutral from the resulting hand-derived direction
-        // (two-hand vector, or the remaining controller's forward).
-        handDerivedDir(tmpDir);
-        recordNeutral(tmpDir);
+      } else if (steeringReleased) {
+        captureSteering(grabbingHands[0] ? 0 : 1);
       }
     }
 
-    if (held) {
-      const bothHands = grabbingHands[0] && grabbingHands[1];
-      computeFrontHand();
-      handDerivedDir(tmpDir);
-      if (bothHands) {
-        tmpA.copy(gripPos[0]).add(gripPos[1]).multiplyScalar(0.5);
-      } else {
-        tmpA.copy(gripPos[frontHand]).addScaledVector(tmpDir, 0.3);
-      }
+    if (held && steeringHand >= 0) {
+      const si = steeringHand;
+      pointingDir(si, tmpDir);
+      // Broom visual follows the steering hand, nose along its pointing.
+      tmpA.copy(sourcePos[si]).addScaledVector(tmpDir, 0.3);
       const f = 1 - Math.exp(-20 * dt);
       broom.position.lerp(tmpA, f);
       dummy.position.copy(broom.position);
@@ -512,26 +681,36 @@ function update(dt) {
       dummy.lookAt(tmpB);
       broom.quaternion.slerp(dummy.quaternion, f);
 
-      // Flight inputs from the broom pose vs the neutral pose at grab.
-      plainDir.x = broomDirV.x; plainDir.y = broomDirV.y; plainDir.z = broomDirV.z;
-      pitchInput = pitchDiffDeg(pitchFromDir(plainDir), neutralPitchDeg);
-      const twist = turnDiffDeg(
+      // Raw offsets from neutral, smoothed (150 ms) BEFORE deadzones.
+      plainDir.x = tmpDir.x; plainDir.y = tmpDir.y; plainDir.z = tmpDir.z;
+      const rawPitch = pitchDiffDeg(pitchFromDir(plainDir), neutralPitchDeg);
+      const rawYaw = turnDiffDeg(
         yawRightFromDir(plainDir), yawRightFromDir(plainFwd), neutralRelYawDeg
       );
-      // Lean: head offset from the grab point along the rig local +X
-      // (right) axis, in RIG space. camera.position is already in rig
-      // space (the camera's parent is the rig), so this is unaffected by
-      // how far the rig has since translated or yawed — unlike a world
-      // position difference dotted with a world right axis.
-      const lean = camera.position.x - headAtGrabRig.x;
-      targetTurn = turnRate(twist, lean);
-      targetSpeed = throttleSpeed(true, triggerValue(frontHand));
+      smPitchOffsetDeg = smooth(smPitchOffsetDeg, rawPitch, dt, INPUT_SMOOTHNESS);
+      // Yaw smoothing is wrap-aware so offsets near +/-180 do not spin.
+      const yawDelta = ((rawYaw - smYawOffsetDeg + 540) % 360) - 180;
+      smYawOffsetDeg += yawDelta * (1 - Math.exp(-INPUT_SMOOTHNESS * Math.max(0, dt)));
+      // Push: steering hand displacement from its rig-space grab point
+      // along rig forward (-Z local => grab.z - current.z).
+      tmpA.copy(sourcePos[si]);
+      rig.worldToLocal(tmpA);
+      const rawPush = steeringGrabRigPos.z - tmpA.z;
+      smPushM = smooth(smPushM, rawPush, dt, INPUT_SMOOTHNESS);
+
+      pitchInput = smPitchOffsetDeg; // + = pointing up = climb
+      targetTurn = pointingTurnRate(smYawOffsetDeg); // + = right
+      const trig = inputModes[si] === 'controller' ? triggerValue(si) : 0;
+      targetSpeed = pushSpeed(smPushM, trig);
     }
-  } else {
-    // Desktop: broom is implicitly held; mouse pitch steers climb/dive,
-    // A/D add turn, W/S set throttle, Space boosts.
-    if (keys.has('KeyW')) desktopThrottle = Math.min(MAX_SPEED, desktopThrottle + 8 * dt);
-    if (keys.has('KeyS')) desktopThrottle = Math.max(CRUISE_SPEED, desktopThrottle - 8 * dt);
+  } else if (desktopStarted) {
+    // Desktop after the first movement key: mouse pitch steers
+    // climb/dive, A/D add turn, W raises throttle, S lowers it
+    // toward 0, releasing W/S eases to a hover, Space boosts
+    // while held. Before the first key press nothing moves.
+    desktopThrottle = stepDesktopThrottle(
+      desktopThrottle, keys.has('KeyW'), keys.has('KeyS'), dt
+    );
     targetSpeed = keys.has('Space') ? MAX_SPEED : desktopThrottle;
     pitchInput = desktopPitchDeg;
     if (keys.has('KeyA') || keys.has('ArrowLeft')) targetTurn -= 45;
@@ -539,6 +718,9 @@ function update(dt) {
     if (keys.has('ArrowUp')) pitchInput = 30;
     if (keys.has('ArrowDown')) pitchInput = -30;
   }
+  // else: desktop before the first movement key — targetSpeed,
+  // targetTurn and pitchInput stay 0, so the player stands still
+  // even though mouse look may have rotated the view.
 
   // Smooth speed/turn, then move only the rig (yaw + translation).
   speedSmooth = smooth(speedSmooth, targetSpeed, dt, SPEED_SMOOTHNESS);
@@ -620,6 +802,10 @@ function update(dt) {
     if (presenting) {
       for (let i = 0; i < 2; i++) {
         if (tmpB.distanceTo(gripPos[i]) < 0.35) caught = true;
+        // Tracked hand: the hand itself (wrist point) catches too.
+        if (inputModes[i] === 'hand' && tmpB.distanceTo(wristPos[i]) < 0.35) {
+          caught = true;
+        }
       }
     }
     tmpC.set(0, 0, BROOM_TIP_Z);
@@ -675,7 +861,7 @@ function updateArrow() {
 }
 
 // Initial broom pose: horizontal, waist height, in front of the player.
-broom.position.set(0, rig.position.y + 0.95, 19.0);
+broom.position.set(0, rig.position.y + 0.95, rig.position.z - 1.0);
 broomDirV.set(0, 0, -1);
 if (viewMode) {
   // Keep the broom out of the screenshot framing centre in view modes.

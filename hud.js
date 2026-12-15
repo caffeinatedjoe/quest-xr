@@ -8,14 +8,17 @@ import * as THREE from 'three';
 export const START_TEXT_LINES = [
   'Catch the golden snitch!',
   '',
-  'Grab the broom with both grips.',
-  'Tip down to dive, up to climb.',
-  'Twist or lean to turn.',
-  'Trigger to speed up.',
+  'Grab the broom: squeeze grip, or make a fist.',
+  'Nothing moves until you grab it.',
+  'The first hand to grab steers.',
+  'Point left or right to turn.',
+  'Tilt hand up to climb, down to dive.',
+  'Push hand forward: faster. Pull back: slower.',
+  'Trigger boosts. Let go to hover.',
   'Catch the snitch with your hand.',
   '',
-  'Desktop: WASD + mouse, Space boosts.',
-  'VR needs the Quest browser (Enter VR).',
+  'Desktop: press WASD or arrows to move.',
+  'Controllers and hand tracking supported.',
 ];
 
 function roundedPanel(ctx, w, h) {
@@ -70,7 +73,7 @@ export function createStartPanel() {
   ctx.font = '500 40px system-ui, sans-serif';
   const lines = START_TEXT_LINES.slice(2);
   for (let i = 0; i < lines.length; i++) {
-    ctx.fillText(lines[i], 512, 168 + i * 50);
+    ctx.fillText(lines[i], 512, 160 + i * 42);
   }
   texture.needsUpdate = true;
   return mesh;

@@ -1,33 +1,58 @@
 // flight.js — pure broom flight math. NO three.js import: plain {x,y,z}
 // objects and numbers only, so Node can unit-test this module.
 //
-// SIGN CONVENTIONS (used by main.js and the tests):
-// - Pitch: POSITIVE pitch = nose UP = climb. pitchDiffDeg is the broom's
-//   pitch minus the neutral pitch recorded at grab (wrapped to [-180,180)).
-//   pitchFromDir(dir) returns degrees of elevation of dir: asin(clamp(dir.y))
-//   in degrees, so a direction tilted up gives a positive value.
-// - Turn: POSITIVE turn = turn RIGHT (clockwise seen from above).
-//   yawRightDeg(dir) measures heading clockwise from -Z:
-//   atan2(dir.x, -dir.z) in degrees. Forward (-Z) is 0, right (+X) is +90,
-//   backward (+Z) is 180/-180, left (-X) is -90. So a broom twisted to the
-//   player's right gives a positive relative yaw, and rig.rotation.y -=
-//   turnRate (three.js yaw is counter-clockwise positive, hence the minus).
-// - Lean: POSITIVE lean = head displaced toward the rig's RIGHT axis from
-//   the head position stored at grab. Positive lean turns right.
-// - Speed: metres per second along the flight direction, 0..MAX_SPEED.
+// STEERING SCHEME (point-to-steer, one steering hand):
+// At grab, the steering hand's pointing direction becomes the neutral:
+// its pitch and its yaw relative to the rig/body heading are recorded.
+// After that, offsets of the pointing direction from neutral steer:
+// pointing left of neutral turns left, right turns right; pointing up
+// climbs, down dives. The yaw offset is measured relative to the body
+// heading every frame, so yawing the rig (caused by steering) rotates
+// both the hand and the heading together and does not feed back.
+//
+// SIGN CONVENTIONS (used by main.js and tests):
+// - Pitch: POSITIVE pitch offset = hand pointing UP relative to neutral
+//   = climb. pitchFromDir(dir) = asin(clamp(dir.y)) in degrees.
+//   pitchDiffDeg(current, neutral) wraps to [-180, 180).
+// - Turn: POSITIVE yaw offset / turn rate = turn RIGHT (clockwise from
+//   above). yawRightFromDir(dir) = atan2(dir.x, -dir.z) in degrees:
+//   forward (-Z) 0, right (+X) +90, backward (+Z) 180, left (-X) -90.
+//   Pointing left of neutral therefore gives a negative offset and a
+//   left turn. three.js rig yaw is counter-clockwise positive, so
+//   main.js applies rig.rotation.y -= turnRate * dt.
+// - Push (speed): POSITIVE push = steering hand displaced FORWARD of
+//   its grab position along the rig forward axis (-Z in rig space).
+//   Forward push speeds up, pulling back slows toward 0.
+// - Speed: metres per second, 0..MAX_SPEED.
+//
+// All raw hand offsets (yaw, pitch, push) are exponentially smoothed
+// with INPUT_SMOOTH_TAU_SEC time constant in main.js BEFORE they reach
+// the deadzone mapping below, so hand jitter never reaches the camera.
 
 export const PITCH_DEADZONE_DEG = 5;
 export const PITCH_SATURATE_DEG = 35;
 export const YAW_DEADZONE_DEG = 5;
-export const YAW_SATURATE_DEG = 45;
+export const YAW_SATURATE_DEG = 40;
 export const MAX_TURN_DEG_PER_SEC = 70;
-export const LEAN_FULL_METERS = 0.35; // head offset that counts as full lean
-export const LEAN_TURN_WEIGHT = 0.45; // lean adds up to 45% of max turn rate
+// Exponential smoothing time constant for raw hand inputs (seconds).
+export const INPUT_SMOOTH_TAU_SEC = 0.15;
+// Equivalent exponential rate 1/tau (1/s), for use with smooth().
+export const INPUT_SMOOTHNESS = 1 / INPUT_SMOOTH_TAU_SEC;
 export const MAX_SPEED = 14;
-export const CRUISE_SPEED = 3;
-export const TURN_SMOOTHNESS = 6; // exponential smoothing rate (1/s)
-export const SPEED_SMOOTHNESS = 2.5;
-export const PITCH_BOUNDS = { minY: 1.0, maxY: 28 };
+// Legacy name kept for import compatibility. There is no auto-cruise:
+// the speed inside the push deadzone (hand at its grab point) is a
+// hover at 0 m/s.
+export const CRUISE_SPEED = 0;
+// Push-to-speed: deadzone in metres either side of the grab point, and
+// the forward push (metres) at which full speed is reached.
+export const SPEED_DEADZONE_M = 0.04;
+export const SPEED_FULL_PUSH_M = 0.30;
+// Controller trigger boost added on top of the push speed (m/s at full
+// trigger), still capped at MAX_SPEED.
+export const TRIGGER_BOOST_MAX_MPS = 4;
+export const TURN_SMOOTHNESS = 6; // output turn smoothing rate (1/s)
+export const SPEED_SMOOTHNESS = 2.5; // output speed smoothing rate (1/s)
+export const PITCH_BOUNDS = { minY: 0, maxY: 28 };
 // Oval pitch outline the player is soft-walled inside (metres).
 export const PITCH_RADII = { x: 60, z: 22.5 };
 
@@ -37,8 +62,7 @@ export function clamp(v, lo, hi) {
 
 // Wrap an angle in degrees to [-180, 180).
 export function wrapDeg(a) {
-  let r = ((a + 180) % 360 + 360) % 360 - 180;
-  return r;
+  return ((a + 180) % 360 + 360) % 360 - 180;
 }
 
 // Elevation of a direction in degrees: positive = pointing up = climb.
@@ -46,23 +70,37 @@ export function pitchFromDir(dir) {
   return Math.asin(clamp(dir.y, -1, 1)) * (180 / Math.PI);
 }
 
-// Heading in degrees, clockwise from -Z (positive = toward +X = right turn).
+// Heading in degrees, clockwise from -Z (positive = toward +X = right).
 export function yawRightFromDir(dir) {
   return Math.atan2(dir.x, -dir.z) * (180 / Math.PI);
 }
 
-// Signed difference between two pitches, wrapped. Positive = nose raised
-// relative to the reference (neutral) pitch.
+// Signed difference between two pitches, wrapped. Positive = pointing
+// raised relative to the neutral pitch (climb).
 export function pitchDiffDeg(currentPitchDeg, neutralPitchDeg) {
   return wrapDeg(currentPitchDeg - neutralPitchDeg);
 }
 
-// Signed broom twist relative to neutral, in the turn convention above.
-// broomYawDeg / headingDeg are yawRightFromDir values; neutralRelativeYawDeg
-// is (broomYaw - heading) recorded at grab. Positive = twisted right.
-export function turnDiffDeg(broomYawDeg, headingDeg, neutralRelativeYawDeg) {
-  const relative = wrapDeg(broomYawDeg - headingDeg);
+// Pointing pitch offset from neutral (degrees, positive = climb).
+// Identical to pitchDiffDeg; named for the steering call site.
+export function pointingPitchOffsetDeg(currentPitchDeg, neutralPitchDeg) {
+  return pitchDiffDeg(currentPitchDeg, neutralPitchDeg);
+}
+
+// Yaw offset of the steering hand's pointing direction from neutral,
+// measured relative to the body heading so rig yaw does not feed back.
+// handYawDeg / headingDeg are yawRightFromDir values;
+// neutralRelativeYawDeg is (handYaw - heading) recorded at grab.
+// Positive = pointing right of neutral = turn right.
+export function turnDiffDeg(handYawDeg, headingDeg, neutralRelativeYawDeg) {
+  const relative = wrapDeg(handYawDeg - headingDeg);
   return wrapDeg(relative - neutralRelativeYawDeg);
+}
+
+// Pointing yaw offset from neutral (degrees, positive = right).
+// Identical to turnDiffDeg; named for the steering call site.
+export function pointingYawOffsetDeg(handYawDeg, headingDeg, neutralRelativeYawDeg) {
+  return turnDiffDeg(handYawDeg, headingDeg, neutralRelativeYawDeg);
 }
 
 // Deadzone + saturation normaliser: 0 inside the deadzone, +/-1 at or
@@ -83,37 +121,101 @@ export function effectivePitchDeg(pitchDiff) {
   return Math.sign(pitchDiff) * mag;
 }
 
-// Vertical speed (m/s) from pitch. The horizontal speed is kept whole and
-// the vertical component is speed * tan(effective pitch), so at the 35 deg
-// saturation the climb/dive rate is about 0.58 * speed. Positive = climb.
+// Vertical speed (m/s) from pitch offset. The horizontal speed is kept
+// whole and the vertical component is speed * tan(effective pitch), so
+// at the 35 deg saturation the climb/dive rate is about 0.58 * speed.
+// Positive = climb.
 export function climbRate(pitchDiff, speed) {
   const rad = (effectivePitchDeg(pitchDiff) * Math.PI) / 180;
   return speed * Math.tan(rad);
 }
 
-// Target turn rate in deg/s (positive = right). Twist beyond the yaw
-// deadzone saturates at YAW_SATURATE_DEG; leaning (metres toward the rig's
-// right) adds up to LEAN_TURN_WEIGHT of the max rate on top. Total is
-// capped at +/-MAX_TURN_DEG_PER_SEC.
-export function turnRate(twistDeg, leanMeters) {
-  const twist = deadzoneNormalize(twistDeg, YAW_DEADZONE_DEG, YAW_SATURATE_DEG);
-  const lean = clamp(leanMeters / LEAN_FULL_METERS, -1, 1);
-  const total = twist * MAX_TURN_DEG_PER_SEC + lean * LEAN_TURN_WEIGHT * MAX_TURN_DEG_PER_SEC;
-  return clamp(total, -MAX_TURN_DEG_PER_SEC, MAX_TURN_DEG_PER_SEC);
+// Target turn rate in deg/s (positive = right) from the smoothed
+// pointing yaw offset: 0 inside +/-5 deg, full 70 deg/s at +/-40 deg.
+export function pointingTurnRate(yawOffsetDeg) {
+  const n = deadzoneNormalize(yawOffsetDeg, YAW_DEADZONE_DEG, YAW_SATURATE_DEG);
+  return clamp(n * MAX_TURN_DEG_PER_SEC, -MAX_TURN_DEG_PER_SEC, MAX_TURN_DEG_PER_SEC);
 }
 
-// Target speed (m/s) while holding the broom. triggerValue is the front
-// hand's analog trigger 0..1. Held with no trigger still auto-cruises.
-export function throttleSpeed(held, triggerValue) {
-  if (!held) return 0;
-  const t = clamp(triggerValue || 0, 0, 1);
-  return Math.max(CRUISE_SPEED, t * MAX_SPEED);
+// Back-compatible short name for pointingTurnRate (one-hand pointing
+// only; there is no twist or lean input anymore).
+export function turnRate(yawOffsetDeg) {
+  return pointingTurnRate(yawOffsetDeg);
+}
+
+// Target speed (m/s) from the steering hand's forward push since grab.
+// pushMeters is the displacement along rig forward (-Z in rig space):
+//   push >= +SPEED_FULL_PUSH_M  -> MAX_SPEED
+//   +SPEED_DEADZONE_M..full     -> linear 0..MAX_SPEED
+//   inside +/-SPEED_DEADZONE_M  -> 0 (hover at the grab point)
+//   push <= +SPEED_DEADZONE_M   -> 0 (pulling back stays at hover)
+// There is no cruise speed: pushSpeed(0, 0) === 0.
+// triggerValue (0..1, controllers only) adds up to
+// TRIGGER_BOOST_MAX_MPS on top; the total is clamped to 0..MAX_SPEED.
+export function pushSpeed(pushMeters, triggerValue) {
+  const p = isFinite(pushMeters) ? pushMeters : 0;
+  let base;
+  if (p >= SPEED_FULL_PUSH_M) {
+    base = MAX_SPEED;
+  } else if (p > SPEED_DEADZONE_M) {
+    const t = (p - SPEED_DEADZONE_M) / (SPEED_FULL_PUSH_M - SPEED_DEADZONE_M);
+    base = MAX_SPEED * clamp(t, 0, 1);
+  } else {
+    base = 0;
+  }
+  const boost = clamp(triggerValue || 0, 0, 1) * TRIGGER_BOOST_MAX_MPS;
+  return clamp(base + boost, 0, MAX_SPEED);
+}
+
+// Alias naming the same push mapping for call sites that read better
+// as speedFromPush.
+export function speedFromPush(pushMeters, triggerValue) {
+  return pushSpeed(pushMeters, triggerValue);
+}
+
+// Grab latch: only the initial grab needs the hand near the handle.
+// Once grabbed, a hand stays grabbed until its intent ends (controller
+// squeeze released, or tracked hand opens) — drifting beyond grab
+// range while pushing the steering hand must not release it.
+export function nextGrabLatched(wasGrabbing, intentHeld, nearHandle) {
+  return wasGrabbing ? !!intentHeld : !!(intentHeld && nearHandle);
+}
+
+// Desktop movement keys: the player stays stationary until one of
+// these is first pressed; mouse look alone never translates.
+export const DESKTOP_MOVEMENT_CODES = [
+  'KeyW', 'KeyS', 'KeyA', 'KeyD', 'Space',
+  'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
+];
+export function isDesktopMovementCode(code) {
+  return DESKTOP_MOVEMENT_CODES.includes(code);
+}
+
+// Desktop throttle rate (m/s per second) while W or S is held.
+export const DESKTOP_THROTTLE_RATE = 8;
+
+// One desktop throttle step: W raises the throttle toward MAX_SPEED,
+// S lowers it toward 0, and with neither held it eases toward a hover
+// at 0. Starts at 0 — there is no auto-cruise throttle.
+export function stepDesktopThrottle(currentMps, upHeld, downHeld, dt) {
+  const cur = isFinite(currentMps) ? clamp(currentMps, 0, MAX_SPEED) : 0;
+  const step = Math.max(0, dt || 0);
+  if (upHeld) return clamp(cur + DESKTOP_THROTTLE_RATE * step, 0, MAX_SPEED);
+  if (downHeld) return clamp(cur - DESKTOP_THROTTLE_RATE * step, 0, MAX_SPEED);
+  return smooth(cur, 0, step, SPEED_SMOOTHNESS);
 }
 
 // Exponential smoothing toward a target: current + (target-current)*(1-e^{-k dt}).
 export function smooth(current, target, dt, responsiveness) {
   const f = 1 - Math.exp(-responsiveness * Math.max(0, dt));
   return current + (target - current) * f;
+}
+
+// Exponential smoothing with an explicit time constant tau (seconds):
+// smoothTau(x, target, dt, 0.15) is the hand-input smoothing.
+export function smoothTau(current, target, dt, tauSec) {
+  const tau = tauSec > 0 ? tauSec : INPUT_SMOOTH_TAU_SEC;
+  return smooth(current, target, dt, 1 / tau);
 }
 
 // Flight velocity for one step: horizontal forward (unit {x,z}) at `speed`,
@@ -165,4 +267,3 @@ export function applySoftBounds(pos, vel, radii, bounds) {
   }
   return hit;
 }
-
