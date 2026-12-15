@@ -35,7 +35,7 @@ canvas {
 }
 
 /* While in immersive-ar, nothing opaque sits behind the canvas, so the
-   Quest passthrough view shows through around the cube and panel. */
+   Quest passthrough view shows through around the orb and panel. */
 body.in-ar {
   background: transparent;
 }
