@@ -33,3 +33,13 @@ h1 {
 canvas {
   display: block;
 }
+
+/* While in immersive-ar, nothing opaque sits behind the canvas, so the
+   Quest passthrough view shows through around the cube and panel. */
+body.in-ar {
+  background: transparent;
+}
+
+body.in-ar canvas {
+  background: transparent;
+}

@@ -1,9 +1,14 @@
 import * as THREE from 'three';
+import { ARButton } from 'three/addons/webxr/ARButton.js';
 import { VRButton } from 'three/addons/webxr/VRButton.js';
 import { XRControllerModelFactory } from 'three/addons/webxr/XRControllerModelFactory.js';
 
+// Dark background used outside XR and in the immersive-vr fallback.
+// In immersive-ar it is set to null so Quest passthrough shows through.
+const darkBackground = new THREE.Color(0x101418);
+
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x101418);
+scene.background = darkBackground;
 
 const camera = new THREE.PerspectiveCamera(
   75,
@@ -13,13 +18,14 @@ const camera = new THREE.PerspectiveCamera(
 );
 camera.position.set(0, 1.6, 0);
 
-const renderer = new THREE.WebGLRenderer({ antialias: true });
+// alpha: true plus a transparent clear color lets the Quest passthrough
+// camera show through behind the cube and panel in immersive-ar.
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setClearColor(0x000000, 0);
 renderer.setPixelRatio(window.devicePixelRatio);
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.xr.enabled = true;
 document.body.appendChild(renderer.domElement);
-
-document.body.appendChild(VRButton.createButton(renderer));
 
 // Lighting
 const hemisphereLight = new THREE.HemisphereLight(0xffffff, 0x444444, 1.2);
@@ -33,6 +39,33 @@ scene.add(directionalLight);
 const grid = new THREE.GridHelper(20, 20, 0x888888, 0x444444);
 grid.position.y = 0;
 scene.add(grid);
+
+// Which XR mode the visible button will start. Set when the button is
+// created below ('immersive-ar' normally, 'immersive-vr' as fallback),
+// so the session handlers know whether to show passthrough.
+let xrMode = null;
+
+renderer.xr.addEventListener('sessionstart', () => {
+  if (xrMode === 'immersive-ar') {
+    // Passthrough / mixed reality: nothing opaque behind the cube,
+    // and no floor grid floating in the real room.
+    scene.background = null;
+    grid.visible = false;
+    renderer.setClearColor(0x000000, 0);
+    document.body.classList.add('in-ar');
+  } else {
+    scene.background = darkBackground;
+    grid.visible = true;
+    document.body.classList.remove('in-ar');
+  }
+});
+
+renderer.xr.addEventListener('sessionend', () => {
+  scene.background = darkBackground;
+  grid.visible = true;
+  renderer.setClearColor(0x000000, 0);
+  document.body.classList.remove('in-ar');
+});
 
 // Spinning cube, about 1.2 m above the floor and 2 m in front.
 const cube = new THREE.Mesh(
@@ -117,26 +150,65 @@ window.addEventListener('resize', () => {
   renderer.setSize(window.innerWidth, window.innerHeight);
 });
 
-// Outside-VR support note (any failure just shows the unsupported message).
+// Outside-XR support note and entry button. immersive-ar (Quest
+// passthrough) is preferred; immersive-vr (VRButton) is the fallback
+// when only that is supported. Exactly one button is shown. Any
+// failure (no navigator.xr, rejected promise) just shows the
+// unsupported message, with no console errors.
 const statusEl = document.getElementById('status');
 const unsupportedMessage =
-  'WebXR immersive-vr is not supported in this browser. On a Meta Quest 2, open this page over HTTPS in the Quest Browser and tap Enter VR.';
+  'Neither immersive-ar (passthrough) nor immersive-vr is supported in this browser. On a Meta Quest 2, open this page over HTTPS in the Quest Browser and tap START AR.';
 
-if (!navigator.xr) {
-  if (statusEl) statusEl.textContent = unsupportedMessage;
-} else {
-  navigator.xr
-    .isSessionSupported('immersive-vr')
-    .then((supported) => {
-      if (!statusEl) return;
-      statusEl.textContent = supported
-        ? 'WebXR immersive-vr is supported. Tap Enter VR to enter VR.'
-        : unsupportedMessage;
-    })
-    .catch(() => {
-      if (statusEl) statusEl.textContent = unsupportedMessage;
-    });
+async function sessionSupported(mode) {
+  try {
+    return await navigator.xr.isSessionSupported(mode);
+  } catch {
+    return false;
+  }
 }
+
+async function setupXRButton() {
+  if (!navigator.xr) {
+    if (statusEl) statusEl.textContent = unsupportedMessage;
+    return;
+  }
+
+  if (await sessionSupported('immersive-ar')) {
+    xrMode = 'immersive-ar';
+    const button = ARButton.createButton(renderer, {
+      optionalFeatures: ['local-floor']
+    });
+    button.addEventListener('click', () => {
+      xrMode = 'immersive-ar';
+    });
+    document.body.appendChild(button);
+    if (statusEl) {
+      statusEl.textContent =
+        'Passthrough (immersive-ar) is supported. Tap START AR to float the cube in your room.';
+    }
+    return;
+  }
+
+  if (await sessionSupported('immersive-vr')) {
+    xrMode = 'immersive-vr';
+    const button = VRButton.createButton(renderer);
+    button.addEventListener('click', () => {
+      xrMode = 'immersive-vr';
+    });
+    document.body.appendChild(button);
+    if (statusEl) {
+      statusEl.textContent =
+        'immersive-ar is not supported here, but immersive-vr is. Tap Enter VR to enter VR.';
+    }
+    return;
+  }
+
+  if (statusEl) statusEl.textContent = unsupportedMessage;
+}
+
+setupXRButton().catch(() => {
+  if (statusEl) statusEl.textContent = unsupportedMessage;
+});
 
 // Render loop (setAnimationLoop so it works in XR).
 const clock = new THREE.Clock();
