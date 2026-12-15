@@ -1,66 +1,166 @@
-// pitch.js — the Quidditch pitch: grass oval with a procedural canvas
-// texture, three golden hoops at each end, low stands with house-colour
-// banners, gradient sky dome, fog and lights. Stands and banners are
-// InstancedMesh so the whole scene stays well under the draw-call budget.
-// No real-time shadows (Quest 2 frame budget).
+// pitch.ts — the Quidditch pitch, film look (procedural, no film assets):
+// striped grass oval, tiered wooden stands with bench rows, railings,
+// support posts and large hanging house-colour banners, four TALL corner
+// towers with long drapes, conical roofs and spectator platforms, golden
+// hoops on very tall poles, an overcast cloudy sky dome (procedural
+// shader noise) and hazy distant Highland hills. Everything repeated is
+// InstancedMesh: ~8 extra draw calls over the previous build.
 
 import * as THREE from '@iwsdk/core';
 import type { Scene, Group, Mesh, InstancedMesh } from '@iwsdk/core';
 
 export const PITCH_LENGTH = 120; // long axis (x), metres
 export const PITCH_WIDTH = 45; // short axis (z), metres
-export const HOOP_HEIGHTS = [9, 12, 15];
-export const HOOP_DIAMETER = 2.5;
+export const HOOP_HEIGHTS = [12, 16, 20];
+export const HOOP_DIAMETER = 3.4;
 const HOOP_X = 52; // hoops sit just inside each end of the oval
 const HOOP_Z = [-4.5, 0, 4.5];
 
-const HOUSE_COLORS = [0xc0392b, 0x1e8449, 0x2471a3, 0xf1c40f]; // red green blue yellow
+// House colour pairs (plain colours only, no crests): main + secondary.
+const HOUSE_PAIRS: [number, number][] = [
+  [0xa31621, 0xd9a514], // scarlet / gold
+  [0x1e6b3a, 0xc0c6cc], // green / silver
+  [0x1f4e9e, 0xb08d57], // blue / bronze
+  [0xe3b505, 0x222222], // yellow / black
+];
 
-function makePitchTexture() {
-  const canvas = document.createElement('canvas');
-  canvas.width = 1024;
-  canvas.height = 384;
-  const ctx = canvas.getContext('2d')!;
-  // Mowing stripes along the length of the pitch.
-  const stripes = 16;
-  for (let i = 0; i < stripes; i++) {
-    ctx.fillStyle = i % 2 === 0 ? '#3d8b37' : '#357a30';
-    ctx.fillRect((canvas.width / stripes) * i, 0, canvas.width / stripes, canvas.height);
-  }
-  // Subtle noise speckle so the grass is not flat colour.
-  ctx.fillStyle = 'rgba(0,0,0,0.05)';
-  for (let i = 0; i < 2500; i++) {
-    ctx.fillRect(Math.random() * canvas.width, Math.random() * canvas.height, 2, 2);
-  }
-  ctx.strokeStyle = 'rgba(255,255,255,0.85)';
-  ctx.lineWidth = 5;
-  // Centre circle and centre line.
-  ctx.beginPath();
-  ctx.arc(canvas.width / 2, canvas.height / 2, 46, 0, Math.PI * 2);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.moveTo(canvas.width / 2, 0);
-  ctx.lineTo(canvas.width / 2, canvas.height);
-  ctx.stroke();
-  // Boundary ellipse-ish rectangle inset (the oval edge comes from the
-  // circular geometry scaled to an ellipse; this inset line reads as the
-  // pitch boundary from the air).
-  ctx.strokeRect(14, 14, canvas.width - 28, canvas.height - 28);
-  const texture = new THREE.CanvasTexture(canvas);
-  texture.colorSpace = THREE.SRGBColorSpace;
-  texture.anisotropy = 4;
-  return texture;
+function canvas(w: number, h: number): [HTMLCanvasElement, CanvasRenderingContext2D] {
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  return [c, c.getContext('2d')!];
 }
 
+function toTexture(c: HTMLCanvasElement): THREE.CanvasTexture {
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = 4;
+  return t;
+}
+
+function makeGrassTexture() {
+  const [cv, ctx] = canvas(2048, 768);
+  const stripes = 20;
+  for (let i = 0; i < stripes; i++) {
+    ctx.fillStyle = i % 2 === 0 ? '#2f7d2e' : '#2a722b';
+    ctx.fillRect((cv.width / stripes) * i, 0, cv.width / stripes, cv.height);
+  }
+  ctx.fillStyle = 'rgba(0,0,0,0.06)';
+  for (let i = 0; i < 9000; i++) ctx.fillRect(Math.random() * cv.width, Math.random() * cv.height, 2, 2);
+  ctx.fillStyle = 'rgba(190,230,130,0.10)';
+  for (let i = 0; i < 5000; i++) ctx.fillRect(Math.random() * cv.width, Math.random() * cv.height, 2, 3);
+  ctx.fillStyle = 'rgba(130,105,60,0.08)';
+  for (let i = 0; i < 40; i++) {
+    ctx.beginPath();
+    ctx.ellipse(Math.random() * cv.width, Math.random() * cv.height, 20 + Math.random() * 60, 8 + Math.random() * 22, Math.random(), 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+  ctx.lineWidth = 7;
+  ctx.beginPath();
+  ctx.arc(cv.width / 2, cv.height / 2, 92, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(cv.width / 2, 0);
+  ctx.lineTo(cv.width / 2, cv.height);
+  ctx.stroke();
+  ctx.strokeRect(20, 20, cv.width - 40, cv.height - 40);
+  return toTexture(cv);
+}
+
+function makeWoodPlankTexture() {
+  const [cv, ctx] = canvas(512, 256);
+  const rows = 8;
+  const rh = cv.height / rows;
+  for (let r = 0; r < rows; r++) {
+    const l = 38 + ((r * 37) % 13);
+    ctx.fillStyle = `hsl(27, 38%, ${l}%)`;
+    ctx.fillRect(0, r * rh, cv.width, rh);
+    for (let i = 0; i < 26; i++) {
+      const y = r * rh + Math.random() * rh;
+      ctx.strokeStyle = Math.random() < 0.6 ? 'rgba(60,38,18,0.35)' : 'rgba(220,180,120,0.30)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(cv.width, y + (Math.random() * 3 - 1.5));
+      ctx.stroke();
+    }
+    ctx.fillStyle = 'rgba(30,18,8,0.85)';
+    ctx.fillRect(0, r * rh + rh - 2, cv.width, 2);
+    ctx.fillRect((r % 2) * 170 + 90, r * rh, 2, rh);
+  }
+  return toTexture(cv);
+}
+
+function makeStoneTexture() {
+  const [cv, ctx] = canvas(512, 512);
+  ctx.fillStyle = '#6e675c';
+  ctx.fillRect(0, 0, cv.width, cv.height);
+  const bh = 64;
+  const bw = 128;
+  for (let row = 0; row < cv.height / bh; row++) {
+    const off = row % 2 ? -bw / 2 : 0;
+    for (let col = -1; col < cv.width / bw + 1; col++) {
+      const l = 46 + ((row * 31 + col * 17) % 11);
+      ctx.fillStyle = `hsl(38, 12%, ${l}%)`;
+      ctx.fillRect(off + col * bw + 3, row * bh + 3, bw - 6, bh - 6);
+    }
+  }
+  ctx.fillStyle = 'rgba(0,0,0,0.07)';
+  for (let i = 0; i < 2600; i++) ctx.fillRect(Math.random() * cv.width, Math.random() * cv.height, 2, 2);
+  return toTexture(cv);
+}
+
+// Grayscale vertical fabric folds (near-white so instance colour shows),
+// with the banner silhouette cut by alpha: swallowtail notch for stand
+// banners, long point for tower drapes.
+function makeFabricTexture(w: number, h: number, pointed: boolean) {
+  const [cv, ctx] = canvas(w, h);
+  ctx.clearRect(0, 0, w, h);
+  ctx.beginPath();
+  if (pointed) {
+    ctx.moveTo(4, 0); ctx.lineTo(w - 4, 0); ctx.lineTo(w - 4, h * 0.84);
+    ctx.lineTo(w / 2, h); ctx.lineTo(4, h * 0.84);
+  } else {
+    ctx.moveTo(4, 0); ctx.lineTo(w - 4, 0); ctx.lineTo(w - 4, h * 0.78);
+    ctx.lineTo(w * 0.62, h * 0.78); ctx.lineTo(w / 2, h * 0.62);
+    ctx.lineTo(w * 0.38, h * 0.78); ctx.lineTo(4, h * 0.78);
+  }
+  ctx.closePath();
+  ctx.save();
+  ctx.clip();
+  ctx.fillStyle = '#f4f4f4';
+  ctx.fillRect(0, 0, w, h);
+  for (let x = 0; x < w; x += 30) {
+    const g = ctx.createLinearGradient(x, 0, x + 30, 0);
+    g.addColorStop(0, 'rgba(0,0,0,0.30)');
+    g.addColorStop(0.45, 'rgba(255,255,255,0.22)');
+    g.addColorStop(1, 'rgba(0,0,0,0.30)');
+    ctx.fillStyle = g;
+    ctx.fillRect(x, 0, 30, h);
+  }
+  ctx.fillStyle = 'rgba(0,0,0,0.22)';
+  ctx.fillRect(0, 0, w, 10);
+  ctx.fillRect(0, h * (pointed ? 0.84 : 0.78) - 14, w, 14);
+  ctx.restore();
+  const t = toTexture(cv);
+  return t;
+}
+
+// Overcast Highland sky: grey-blue gradient, mist at the horizon, and
+// soft procedural cloud variation (two-octave value noise projected on
+// the dome direction). Static (no time uniform) so it never shimmers.
 function makeSkyDome() {
   const geo = new THREE.SphereGeometry(420, 24, 12);
   const mat = new THREE.ShaderMaterial({
     side: THREE.BackSide,
     depthWrite: false,
     uniforms: {
-      top: { value: new THREE.Color(0x2b62a8) },
-      mid: { value: new THREE.Color(0x7fb2e0) },
-      bottom: { value: new THREE.Color(0xdfeecf) },
+      top: { value: new THREE.Color(0x7d8fa3) },
+      mid: { value: new THREE.Color(0xaebbc0) },
+      bottom: { value: new THREE.Color(0xc6cdb8) },
+      cloudLight: { value: new THREE.Color(0xe4e9e6) },
+      cloudDark: { value: new THREE.Color(0xb6c3cd) },
     },
     vertexShader: [
       'varying vec3 vPos;',
@@ -70,14 +170,27 @@ function makeSkyDome() {
       '}',
     ].join('\n'),
     fragmentShader: [
-      'uniform vec3 top;',
-      'uniform vec3 mid;',
-      'uniform vec3 bottom;',
+      'uniform vec3 top; uniform vec3 mid; uniform vec3 bottom;',
+      'uniform vec3 cloudLight; uniform vec3 cloudDark;',
       'varying vec3 vPos;',
+      'float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }',
+      'float noise(vec2 p){',
+      '  vec2 i = floor(p); vec2 f = fract(p);',
+      '  vec2 u = f * f * (3.0 - 2.0 * f);',
+      '  return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), u.x),',
+      '             mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x), u.y);',
+      '}',
       'void main() {',
-      '  float h = normalize(vPos).y;',
+      '  vec3 d = normalize(vPos);',
+      '  float h = d.y;',
       '  vec3 c = h > 0.12 ? mix(mid, top, smoothstep(0.12, 0.65, h))',
       '                    : mix(bottom, mid, smoothstep(-0.08, 0.12, h));',
+      '  vec2 p = d.xz / (abs(h) + 0.35);',
+      '  float n = noise(p * 8.0) * 0.62 + noise(p * 16.0) * 0.38;',
+      '  vec3 cloud = mix(cloudDark, cloudLight, smoothstep(0.32, 0.72, n));',
+      '  float cmask = smoothstep(-0.02, 0.28, h) * 0.16;',
+      '  c = mix(c, cloud, cmask);',
+      '  c = mix(c, bottom, smoothstep(0.12, -0.05, h) * 0.7);',
       '  gl_FragColor = vec4(c, 1.0);',
       '}',
     ].join('\n'),
@@ -90,15 +203,19 @@ function makeSkyDome() {
 function buildHoops(scene: Scene): Group {
   const group = new THREE.Group();
   const goldMat = new THREE.MeshStandardMaterial({
-    color: 0xd4af37,
-    metalness: 0.9,
-    roughness: 0.3,
+    color: 0xf0c75e, metalness: 0.8, roughness: 0.3, emissive: 0x6b4d08, emissiveIntensity: 0.7,
   });
-  const poleMat = new THREE.MeshStandardMaterial({ color: 0x6b4a2b, roughness: 0.9 });
-  const ringGeo = new THREE.TorusGeometry(HOOP_DIAMETER / 2, 0.11, 10, 32);
-  const poleGeo = new THREE.CylinderGeometry(0.09, 0.13, 1, 8);
+  const bronzeMat = new THREE.MeshStandardMaterial({
+    color: 0xc09a4a, metalness: 0.65, roughness: 0.42, emissive: 0x3a2800, emissiveIntensity: 0.6,
+  });
+  const ringGeo = new THREE.TorusGeometry(HOOP_DIAMETER / 2, 0.24, 12, 40);
+  const poleGeo = new THREE.CylinderGeometry(0.15, 0.26, 1, 12);
+  const collarGeo = new THREE.TorusGeometry(0.3, 0.09, 8, 16);
+  const baseGeo = new THREE.CylinderGeometry(0.34, 0.62, 0.9, 12);
   const rings = new THREE.InstancedMesh(ringGeo, goldMat, 6);
-  const poles = new THREE.InstancedMesh(poleGeo, poleMat, 6);
+  const poles = new THREE.InstancedMesh(poleGeo, bronzeMat, 6);
+  const collars = new THREE.InstancedMesh(collarGeo, goldMat, 6);
+  const bases = new THREE.InstancedMesh(baseGeo, bronzeMat, 6);
   const m = new THREE.Matrix4();
   const q = new THREE.Quaternion();
   const e = new THREE.Euler();
@@ -109,152 +226,364 @@ function buildHoops(scene: Scene): Group {
     for (let i = 0; i < 3; i++) {
       const h = HOOP_HEIGHTS[i]!;
       const z = HOOP_Z[i]!;
-      // Ring plane faces along the pitch (toward the other end).
       e.set(0, Math.PI / 2, 0);
       q.setFromEuler(e);
       pos.set(endX, h, z);
       scl.set(1, 1, 1);
       m.compose(pos, q, scl);
       rings.setMatrixAt(idx, m);
-      // Thin pole from the ground to the bottom of the ring, just behind it.
-      const poleHeight = h - HOOP_DIAMETER / 2;
+      const poleHeight = h - HOOP_DIAMETER / 2 + 0.3;
+      const px = endX + (endX > 0 ? 0.45 : -0.45);
       e.set(0, 0, 0);
       q.setFromEuler(e);
-      pos.set(endX + (endX > 0 ? 0.35 : -0.35), poleHeight / 2, z);
+      pos.set(px, poleHeight / 2, z);
       scl.set(1, poleHeight, 1);
       m.compose(pos, q, scl);
       poles.setMatrixAt(idx, m);
+      e.set(Math.PI / 2, 0, 0);
+      q.setFromEuler(e);
+      pos.set(px, poleHeight - 0.4, z);
+      scl.set(1, 1, 1);
+      m.compose(pos, q, scl);
+      collars.setMatrixAt(idx, m);
+      e.set(0, 0, 0);
+      q.setFromEuler(e);
+      pos.set(px, 0.45, z);
+      m.compose(pos, q, scl.set(1, 1, 1));
+      bases.setMatrixAt(idx, m);
       idx++;
     }
   }
-  rings.instanceMatrix.needsUpdate = true;
-  poles.instanceMatrix.needsUpdate = true;
-  group.add(rings);
-  group.add(poles);
+  for (const im of [rings, poles, collars, bases]) {
+    im.instanceMatrix.needsUpdate = true;
+    group.add(im);
+  }
   scene.add(group);
   return group;
 }
 
-// Low tiered stands all around the oval (one InstancedMesh) plus hanging
-// house-colour banners (another InstancedMesh with per-instance colour).
+// Tiered wooden stands: plank-textured tier blocks, bench seats/backs,
+// support posts and top-rail railings (all trim in ONE unit-box
+// InstancedMesh with per-instance colour), plus large hanging banners
+// with secondary-colour top bands.
 function buildStands(scene: Scene): { blocks: InstancedMesh; banners: InstancedMesh } {
   const segments = 44;
-  const tiers = 3;
-  const blockCount = segments * tiers;
-  const blockGeo = new THREE.BoxGeometry(7.2, 1.6, 2.2);
-  const blockMat = new THREE.MeshStandardMaterial({ color: 0x8a7f72, roughness: 0.95 });
-  const blocks = new THREE.InstancedMesh(blockGeo, blockMat, blockCount);
-  const bannerGeo = new THREE.PlaneGeometry(1.5, 2.4);
-  const bannerMat = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide });
-  const banners = new THREE.InstancedMesh(bannerGeo, bannerMat, segments * 2);
-
+  const tiers = 4;
+  const blockGeo = new THREE.BoxGeometry(7.7, 1.5, 2.3);
+  const blockMat = new THREE.MeshStandardMaterial({ map: makeWoodPlankTexture(), roughness: 0.92 });
+  const blocks = new THREE.InstancedMesh(blockGeo, blockMat, segments * tiers);
+  const trimCount = segments * tiers * 4 + segments * 7;
+  const trim = new THREE.InstancedMesh(
+    new THREE.BoxGeometry(1, 1, 1),
+    new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.85, metalness: 0.15 }),
+    trimCount,
+  );
+  const bannerCount = segments * 2;
+  const banners = new THREE.InstancedMesh(
+    new THREE.PlaneGeometry(2.7, 4.3),
+    new THREE.MeshStandardMaterial({
+      map: makeFabricTexture(256, 384, false), roughness: 0.9,
+      side: THREE.DoubleSide, alphaTest: 0.5,
+    }),
+    bannerCount,
+  );
+  const bands = new THREE.InstancedMesh(
+    new THREE.PlaneGeometry(2.7, 0.75),
+    new THREE.MeshStandardMaterial({ roughness: 0.9, side: THREE.DoubleSide }),
+    bannerCount,
+  );
   const m = new THREE.Matrix4();
   const q = new THREE.Quaternion();
   const e = new THREE.Euler();
   const p = new THREE.Vector3();
-  const s = new THREE.Vector3(1, 1, 1);
+  const s = new THREE.Vector3();
   const col = new THREE.Color();
   let bi = 0;
+  let ti = 0;
   let ni = 0;
+  const putTrim = (x: number, y: number, z: number, yaw: number, sx: number, sy: number, sz: number, hex: number) => {
+    e.set(0, yaw, 0);
+    q.setFromEuler(e);
+    p.set(x, y, z);
+    s.set(sx, sy, sz);
+    m.compose(p, q, s);
+    trim.setMatrixAt(ti, m);
+    trim.setColorAt(ti, col.setHex(hex));
+    ti++;
+  };
   for (let i = 0; i < segments; i++) {
     const a = (i / segments) * Math.PI * 2;
     const ca = Math.cos(a);
     const sa = Math.sin(a);
-    // Tangent to the ellipse at angle a: d/da (60cos a, 22.5 sin a).
-    // Box local +X rotated by yaw gives (cos yaw, 0, -sin yaw), so
-    // yaw = atan2(-tz, tx) aligns the block length with the tangent.
     const yaw = Math.atan2(-(PITCH_WIDTH / 2) * ca, -(PITCH_LENGTH / 2) * sa);
-    e.set(0, yaw, 0);
-    q.setFromEuler(e);
-    for (let t = 0; t < tiers; t++) {
-      const f = 1.16 + t * 0.055;
-      p.set(ca * (PITCH_LENGTH / 2) * f, 0.8 + t * 1.5, sa * (PITCH_WIDTH / 2) * f + sa * t * 1.2);
-      p.z = sa * ((PITCH_WIDTH / 2) * f + t * 1.1);
-      m.compose(p, q, s);
-      blocks.setMatrixAt(bi++, m);
-    }
-    // One banner per segment on the front tier, alternating house colours.
-    const f = 1.14;
-    p.set(ca * (PITCH_LENGTH / 2) * f, 2.6, sa * ((PITCH_WIDTH / 2) * f));
-    // Banner faces the pitch centre.
-    e.set(0, Math.atan2(-p.x, -p.z), 0);
-    q.setFromEuler(e);
-    m.compose(p, q, s);
-    banners.setMatrixAt(ni, m);
-    banners.setColorAt(ni, col.setHex(HOUSE_COLORS[i % 4]));
-    ni++;
-    // Second banner offset along the tangent.
     const tx = -sa;
     const tz = ca;
-    p.x += tx * 3.4;
-    p.z += tz * 3.4;
-    e.set(0, Math.atan2(-p.x, -p.z), 0);
-    q.setFromEuler(e);
-    m.compose(p, q, s);
-    banners.setMatrixAt(ni, m);
-    banners.setColorAt(ni, col.setHex(HOUSE_COLORS[(i + 2) % 4]));
-    ni++;
+    for (let t = 0; t < tiers; t++) {
+      const f = 1.16 + t * 0.055;
+      const cx = ca * (PITCH_LENGTH / 2) * f;
+      const cz = sa * ((PITCH_WIDTH / 2) * f + t * 1.1);
+      const cy = 0.8 + t * 1.5;
+      e.set(0, yaw, 0);
+      q.setFromEuler(e);
+      p.set(cx, cy, cz);
+      s.set(1, 1, 1);
+      m.compose(p, q, s);
+      blocks.setMatrixAt(bi++, m);
+      const hl = Math.hypot(cx, cz) || 1;
+      const ix = -cx / hl;
+      const iz = -cz / hl;
+      const topY = cy + 0.75;
+      // Bench seat + backrest on the pitch-facing top edge of the tier.
+      putTrim(cx + ix * 0.85, topY + 0.08, cz + iz * 0.85, yaw, 7.7, 0.14, 0.55, 0x8a683f);
+      putTrim(cx + ix * 1.18, topY + 0.38, cz + iz * 1.18, yaw, 7.7, 0.55, 0.1, 0x75552f);
+      // Support posts at both ends of the tier front.
+      for (const sideSign of [-1, 1]) {
+        putTrim(
+          cx + ix * 1.05 + tx * 3.3 * sideSign, cy - 0.72, cz + iz * 1.05 + tz * 3.3 * sideSign,
+          yaw, 0.24, 1.5, 0.24, 0x54381f,
+        );
+      }
+    }
+    // Top-tier railing: two rails + five balusters on the front edge.
+    const fTop = 1.16 + 3 * 0.055;
+    const cxTop = ca * (PITCH_LENGTH / 2) * fTop;
+    const czTop = sa * ((PITCH_WIDTH / 2) * fTop + 3 * 1.1);
+    const hlTop = Math.hypot(cxTop, czTop) || 1;
+    const ixTop = -cxTop / hlTop;
+    const izTop = -czTop / hlTop;
+    const railY = 0.8 + 3 * 1.5 + 0.75;
+    putTrim(cxTop + ixTop * 1.25, railY + 0.62, czTop + izTop * 1.25, yaw, 7.7, 0.1, 0.1, 0x2f2a24);
+    putTrim(cxTop + ixTop * 1.25, railY + 0.32, czTop + izTop * 1.25, yaw, 7.7, 0.07, 0.07, 0x2f2a24);
+    for (const off of [-3.4, -1.7, 0, 1.7, 3.4]) {
+      putTrim(cxTop + ixTop * 1.25 + tx * off, railY + 0.31, czTop + izTop * 1.25 + tz * off, yaw, 0.09, 0.64, 0.09, 0x3a3227);
+    }
+    // Two large banners draped over the tier steps: top edge at the
+    // top rail, bottom edge at the first tier's front face, tilted to
+    // follow the stair slope so no tier occludes them.
+    const f0 = 1.16;
+    const bx0 = ca * (PITCH_LENGTH / 2) * f0;
+    const bz0 = sa * ((PITCH_WIDTH / 2) * f0);
+    const hl0 = Math.hypot(bx0, bz0) || 1;
+    const ix0 = -bx0 / hl0;
+    const iz0 = -bz0 / hl0;
+    const topX = cxTop + ixTop * 1.35;
+    const topZ = czTop + izTop * 1.35;
+    const topY2 = railY + 0.55;
+    const botX = bx0 + ix0 * 1.45;
+    const botZ = bz0 + iz0 * 1.45;
+    const botY = 0.85;
+    const dyv = topY2 - botY;
+    const dxv = topX - botX;
+    const dzv = topZ - botZ;
+    const slopeLen = Math.hypot(dxv, dyv, dzv);
+    const tilt = Math.atan2(Math.hypot(dxv, dzv), dyv);
+    const qTilt = new THREE.Quaternion();
+    for (let b = 0; b < 2; b++) {
+      const off = b === 0 ? -1.9 : 1.9;
+      const mx = (topX + botX) / 2 + tx * off;
+      const mz = (topZ + botZ) / 2 + tz * off;
+      const my = (topY2 + botY) / 2;
+      const byaw = Math.atan2(-mx, -mz);
+      const mainIdx = (i + (b === 0 ? 0 : 2)) % 4;
+      const pair = HOUSE_PAIRS[mainIdx]!;
+      q.setFromEuler(new THREE.Euler(0, byaw, 0));
+      qTilt.setFromAxisAngle(new THREE.Vector3(1, 0, 0), -tilt);
+      q.multiply(qTilt);
+      p.set(mx, my, mz);
+      s.set(1.15, slopeLen / 4.3, 1);
+      m.compose(p, q, s);
+      banners.setMatrixAt(ni, m);
+      banners.setColorAt(ni, col.setHex(pair[0]));
+      // Secondary-colour band near the top of the drape.
+      const bandOffY = (slopeLen / 2 - 0.55);
+      p.set(mx - Math.sin(byaw) * 0, my, mz);
+      p.y = my + Math.cos(tilt) * bandOffY;
+      p.x = mx - ixTop * Math.sin(tilt) * bandOffY;
+      p.z = mz - izTop * Math.sin(tilt) * bandOffY;
+      s.set(1.15, 1, 1);
+      m.compose(p, q, s);
+      bands.setMatrixAt(ni, m);
+      bands.setColorAt(ni, col.setHex(pair[1]));
+      ni++;
+    }
   }
   blocks.count = bi;
+  trim.count = ti;
   banners.count = ni;
-  blocks.instanceMatrix.needsUpdate = true;
-  banners.instanceMatrix.needsUpdate = true;
-  if (banners.instanceColor) banners.instanceColor.needsUpdate = true;
-  scene.add(blocks);
-  scene.add(banners);
+  bands.count = ni;
+  for (const im of [blocks, trim, banners, bands]) {
+    im.instanceMatrix.needsUpdate = true;
+    if (im.instanceColor) im.instanceColor.needsUpdate = true;
+    scene.add(im);
+  }
   return { blocks, banners };
 }
 
-// Four corner tower boxes (commentary / score towers) as a single merged
-// set of meshes is overkill; one InstancedMesh of stacked boxes suffices.
-function buildTowers(scene: Scene): InstancedMesh {
-  const geo = new THREE.BoxGeometry(4, 1, 4);
-  const mat = new THREE.MeshStandardMaterial({ color: 0x74685a, roughness: 0.95 });
-  const towers = new THREE.InstancedMesh(geo, mat, 16);
-  const m = new THREE.Matrix4();
-  const corners = [
-    [62, 26], [-62, 26], [62, -26], [-62, -26],
+// Four TALL corner towers (~34 m to the finial, stands top out ~7 m):
+// tapered stone-textured levels, an open spectator platform with
+// parapet and corner posts, a conical roof with gold finial, and long
+// pointed house-colour drapes down the two pitch-facing sides.
+function buildTowers(scene: Scene): { boxes: InstancedMesh; drapes: InstancedMesh } {
+  const geo = new THREE.BoxGeometry(4.6, 1, 4.6);
+  const mat = new THREE.MeshStandardMaterial({ map: makeStoneTexture(), roughness: 0.95 });
+  const corners: [number, number][] = [
+    [66, 28], [-66, 28], [66, -28], [-66, -28],
   ];
+  const levels = 11;
+  const levelH = 2.4;
+  const perTower = levels + 1 + 4 + 4;
+  const boxes = new THREE.InstancedMesh(geo, mat, corners.length * perTower);
+  const roofGeo = new THREE.ConeGeometry(3.9, 3.6, 16);
+  const roofMat = new THREE.MeshStandardMaterial({ color: 0x39414c, roughness: 0.8 });
+  const roofs = new THREE.InstancedMesh(roofGeo, roofMat, corners.length);
+  const finialMat = new THREE.MeshStandardMaterial({
+    color: 0xe6b84f, metalness: 0.85, roughness: 0.3, emissive: 0x2a1d00,
+  });
+  const finials = new THREE.InstancedMesh(new THREE.SphereGeometry(0.4, 12, 10), finialMat, corners.length);
+  const drapes = new THREE.InstancedMesh(
+    new THREE.PlaneGeometry(4.9, 19),
+    new THREE.MeshStandardMaterial({
+      map: makeFabricTexture(256, 512, true), roughness: 0.9,
+      side: THREE.DoubleSide, alphaTest: 0.5,
+    }),
+    corners.length * 2,
+  );
+  const m = new THREE.Matrix4();
+  const q = new THREE.Quaternion();
+  const e = new THREE.Euler();
+  const col = new THREE.Color();
+  const topY = levels * levelH; // 26.4
   let idx = 0;
-  for (const [cx, cz] of corners) {
-    for (let lvl = 0; lvl < 4; lvl++) {
-      const w = 1 - lvl * 0.12;
-      m.makeScale(w, 2.4, w);
-      m.setPosition(cx, 1.2 + lvl * 2.4, cz);
-      towers.setMatrixAt(idx++, m);
+  let di = 0;
+  corners.forEach(([cx, cz], ci) => {
+    for (let lvl = 0; lvl < levels; lvl++) {
+      const w = 1 - lvl * 0.035;
+      m.makeScale(w, levelH, w);
+      m.setPosition(cx, levelH / 2 + lvl * levelH, cz);
+      boxes.setMatrixAt(idx++, m);
     }
+    // Spectator platform.
+    m.makeScale(1.45, 1.0, 1.45);
+    m.setPosition(cx, topY + 0.5, cz);
+    boxes.setMatrixAt(idx++, m);
+    // Parapets (4 thin boxes around the platform edge).
+    const half = 3.2;
+    const py = topY + 1.45;
+    const par: [number, number, number, number][] = [
+      [0, -half, 6.7, 0.3], [0, half, 6.7, 0.3], [-half, 0, 0.3, 6.7], [half, 0, 0.3, 6.7],
+    ];
+    for (const [ox, oz, sx, sz] of par) {
+      m.makeScale(sx / 4.6, 0.9, sz / 4.6);
+      m.setPosition(cx + ox, py, cz + oz);
+      boxes.setMatrixAt(idx++, m);
+    }
+    // Corner posts up to the roof.
+    for (const [ox, oz] of [[-2.7, -2.7], [2.7, -2.7], [-2.7, 2.7], [2.7, 2.7]] as [number, number][]) {
+      m.makeScale(0.35 / 4.6, 2.8, 0.35 / 4.6);
+      m.setPosition(cx + ox, topY + 1.0 + 1.4, cz + oz);
+      boxes.setMatrixAt(idx++, m);
+    }
+    // Roof + finial.
+    m.makeScale(1, 1, 1);
+    m.setPosition(cx, topY + 3.6 + 1.8, cz);
+    roofs.setMatrixAt(ci, m);
+    m.setPosition(cx, topY + 3.6 + 3.8, cz);
+    finials.setMatrixAt(ci, m);
+    // Long drapes on the two sides facing the pitch (axis faces toward
+    // the centre in x and in z).
+    const sx = cx > 0 ? -1 : 1;
+    const sz = cz > 0 ? -1 : 1;
+    const drapeY = 16.5;
+    e.set(0, Math.atan2(sx, 0), 0);
+    q.setFromEuler(e);
+    m.compose(new THREE.Vector3(cx + sx * 2.25, drapeY, cz), q, new THREE.Vector3(1, 1, 1));
+    drapes.setMatrixAt(di, m);
+    drapes.setColorAt(di, col.setHex(HOUSE_PAIRS[ci % 4]![0]));
+    di++;
+    e.set(0, Math.atan2(0, sz), 0);
+    q.setFromEuler(e);
+    m.compose(new THREE.Vector3(cx, drapeY, cz + sz * 2.25), q, new THREE.Vector3(1, 1, 1));
+    drapes.setMatrixAt(di, m);
+    drapes.setColorAt(di, col.setHex(HOUSE_PAIRS[ci % 4]![0]));
+    di++;
+  });
+  for (const im of [boxes, roofs, finials, drapes] as InstancedMesh[]) {
+    im.instanceMatrix.needsUpdate = true;
+    if (im.instanceColor) im.instanceColor.needsUpdate = true;
+    scene.add(im);
   }
-  towers.instanceMatrix.needsUpdate = true;
-  scene.add(towers);
-  return towers;
+  return { boxes, drapes };
 }
 
-// Build the whole pitch into `scene`. Returns refs a caller may need.
-export function buildPitch(scene: Scene): { field: Mesh; hoops: Group; stands: { blocks: InstancedMesh; banners: InstancedMesh }; towers: InstancedMesh } {
-  scene.fog = new THREE.Fog(0xbcd4e8, 90, 340);
+// Distant Highland hills and mountains: two hazy rings of smooth cones,
+// colours close to the fog/mist so they read as atmospheric ranges, not
+// pyramids. One InstancedMesh.
+function buildHills(scene: Scene): InstancedMesh {
+  const geo = new THREE.ConeGeometry(1, 1, 24, 3);
+  // Jitter ring vertices (deterministic) so silhouettes read as ridged
+  // ranges, not smooth pyramids.
+  const posAttr = geo.attributes.position as THREE.BufferAttribute;
+  for (let vi = 0; vi < posAttr.count; vi++) {
+    const vx = posAttr.getX(vi);
+    const vy = posAttr.getY(vi);
+    const vz = posAttr.getZ(vi);
+    const hsh = Math.sin(vi * 127.1) * 43758.5453;
+    const jr = (hsh - Math.floor(hsh) - 0.5) * 0.35 * (0.5 - Math.abs(vy));
+    const rl = Math.hypot(vx, vz);
+    if (rl > 0.01) {
+      const k = 1 + jr;
+      posAttr.setX(vi, vx * k);
+      posAttr.setZ(vi, vz * k);
+    }
+  }
+  geo.computeVertexNormals();
+  const mat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1, flatShading: true });
+  const hills = new THREE.InstancedMesh(geo, mat, 26);
+  const m = new THREE.Matrix4();
+  const q = new THREE.Quaternion();
+  const col = new THREE.Color();
+  for (let i = 0; i < 26; i++) {
+    const a = (i / 26) * Math.PI * 2 + (i % 3) * 0.06;
+    const far = i % 2 === 0;
+    const r = far ? 330 + (i % 3) * 12 : 250 + (i % 4) * 14;
+    const w = far ? 105 + (i % 5) * 22 : 65 + (i % 5) * 16;
+    const h = far ? 44 + (i % 4) * 11 : 24 + (i % 4) * 8;
+    q.setFromAxisAngle(new THREE.Vector3(0, 1, 0), i * 1.37);
+    m.compose(
+      new THREE.Vector3(Math.cos(a) * r, h / 2 - 3, Math.sin(a) * r), q,
+      new THREE.Vector3(w, h, w * 0.75),
+    );
+    hills.setMatrixAt(i, m);
+    hills.setColorAt(i, col.setHSL(0.37, 0.22, far ? 0.24 + (i % 3) * 0.02 : 0.18 + (i % 4) * 0.02));
+  }
+  hills.instanceMatrix.needsUpdate = true;
+  if (hills.instanceColor) hills.instanceColor.needsUpdate = true;
+  scene.add(hills);
+  return hills;
+}
 
-  const hemi = new THREE.HemisphereLight(0xcfe5ff, 0x4a6b3a, 1.15);
+export function buildPitch(scene: Scene): { field: Mesh; hoops: Group; stands: { blocks: InstancedMesh; banners: InstancedMesh }; towers: { boxes: InstancedMesh; drapes: InstancedMesh }; hills: InstancedMesh } {
+  scene.fog = new THREE.Fog(0xa9b39e, 90, 500);
+
+  const hemi = new THREE.HemisphereLight(0xc3cfdd, 0x51753f, 1.55);
   scene.add(hemi);
-  const sun = new THREE.DirectionalLight(0xfff2d8, 2.0);
+  const sun = new THREE.DirectionalLight(0xf5efdd, 1.6);
   sun.position.set(60, 90, 30);
   scene.add(sun);
 
   scene.add(makeSkyDome());
 
-  // Outer apron so the horizon is grass-green, not void.
   const apron = new THREE.Mesh(
-    new THREE.CircleGeometry(300, 40),
-    new THREE.MeshStandardMaterial({ color: 0x2f652b, roughness: 1 })
+    new THREE.CircleGeometry(430, 40),
+    new THREE.MeshStandardMaterial({ color: 0x2c6e2a, roughness: 1 })
   );
   apron.rotation.x = -Math.PI / 2;
   apron.position.y = -0.05;
   scene.add(apron);
 
-  // The oval itself: a circle scaled to 120 x 45 m, planar UVs map the
-  // canvas texture across it.
   const field = new THREE.Mesh(
     new THREE.CircleGeometry(1, 48),
-    new THREE.MeshStandardMaterial({ map: makePitchTexture(), roughness: 1 })
+    new THREE.MeshStandardMaterial({ map: makeGrassTexture(), roughness: 1 })
   );
   field.scale.set(PITCH_LENGTH / 2 + 3, PITCH_WIDTH / 2 + 2, 1);
   field.rotation.x = -Math.PI / 2;
@@ -263,6 +592,6 @@ export function buildPitch(scene: Scene): { field: Mesh; hoops: Group; stands: {
   const hoops = buildHoops(scene);
   const stands = buildStands(scene);
   const towers = buildTowers(scene);
-  return { field, hoops, stands, towers };
+  const hills = buildHills(scene);
+  return { field, hoops, stands, towers, hills };
 }
-

@@ -29,8 +29,14 @@ jobs:
         run: |
           npm ci
           npm run typecheck
-          node test/quidditch-test.mjs
+          npm test
           npm run build
+      - name: Install Chromium for the perf gate
+        working-directory: iwsdk
+        run: npx playwright install --with-deps chromium
+      - name: Perf gate (draw calls, triangles, texture memory)
+        working-directory: iwsdk
+        run: npm run perf
       - name: Assemble site
         run: |
           mkdir -p _site/next

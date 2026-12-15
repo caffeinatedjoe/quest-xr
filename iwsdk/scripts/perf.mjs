@@ -1,0 +1,159 @@
+// Perf gate: scripted fixed-path benchmark in the IWER emulator.
+//
+// Path: reload -> enter XR (controller mode) -> sample at start ->
+// grab broom (squeeze) -> push to full speed -> sample flying ->
+// release. Samples render-stats (renderer.info as reported in XR,
+// both eyes) plus the GameState ECS counters (heap via
+// performance.memory where the browser exposes it).
+//
+// Budgets (docs/perf.md): <=100 draw calls, <=250k triangles,
+// <=64 MB estimated texture memory. Exits non-zero on overrun and
+// writes perf-results.json.
+//
+// CI: on a headless ubuntu runner this script starts the dev server
+// itself (`iwsdk dev up --ai-mode agent`) if none is running and
+// stops only the server it started. Chromium comes from the repo's
+// Playwright install (`npx playwright install chromium`).
+
+import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+
+const BUDGETS = { drawCalls: 100, triangles: 250000, textureMemMb: 64 };
+// Procedural canvas textures in the app (w x h). Texture memory is
+// estimated at RGBA8 + full mip chain (x4/3); render-stats reports
+// only the texture count, not sizes.
+const CANVAS_TEXTURES = [
+  [2048, 768], // pitch grass (polish2: larger, richer)
+  [512, 256], // stand wood planks
+  [512, 512], // tower stone
+  [256, 384], // banner fabric
+  [256, 512], // tower drape fabric
+  [1024, 640], // start panel
+  [512, 256], // broom HUD
+  [1024, 384], // caught panel
+  [128, 128], // snitch glow
+  [256, 256], // comfort vignette
+  [256, 64], // broom wood grain
+];
+const textureMemMb = CANVAS_TEXTURES.reduce((a, [w, h]) => a + w * h * 4 * (4 / 3), 0) / 1048576;
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function cli(args, timeoutMs = 90000) {
+  return new Promise((resolve) => {
+    execFile('npx', ['@iwsdk/cli', ...args], { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 }, (err, stdout) => {
+      if (err) return resolve({ ok: false, error: String(err).slice(0, 400) });
+      try {
+        const start = stdout.indexOf('{');
+        const end = stdout.lastIndexOf('}');
+        resolve(JSON.parse(stdout.slice(start, end + 1)));
+      } catch {
+        resolve({ ok: false, error: 'unparseable CLI output' });
+      }
+    });
+  });
+}
+
+async function devReady() {
+  const r = await cli(['dev', 'status'], 30000);
+  return r?.data?.state?.browserCommandReady === true;
+}
+
+async function ensureServer() {
+  if (await devReady()) return false;
+  console.log('perf: no dev server ready — starting `iwsdk dev up --ai-mode agent`');
+  execFile('npx', ['@iwsdk/cli', 'dev', 'up', '--ai-mode', 'agent', '--timeout', '120000'], { timeout: 150000 }, () => {});
+  for (let i = 0; i < 36; i++) {
+    await sleep(5000);
+    if (await devReady()) return true;
+  }
+  throw new Error('dev server did not become browserCommandReady');
+}
+
+let startedByScript = false;
+
+async function gameStateEntity() {
+  const r = await cli(['ecs', 'find', '--input-json', JSON.stringify({ withComponents: ['GameState'], limit: 5 })]);
+  return r?.data?.result?.entities?.[0]?.entityIndex ?? null;
+}
+
+async function sample(name, entity) {
+  await cli(['browser', 'screenshot', '--input-json', '{}', '--output-file', 'screenshots/perf-sample.png'], 60000);
+  const stats = await cli(['scene', 'render-stats', '--input-json', '{}']);
+  const gsRes = entity != null
+    ? await cli(['ecs', 'query', '--input-json', JSON.stringify({ entityIndex: entity, components: ['GameState'] })])
+    : null;
+  const gs = gsRes?.data?.result?.components?.[0]?.values ?? {};
+  const s = stats?.data?.result ?? {};
+  return {
+    name,
+    calls: s.calls ?? null,
+    triangles: s.triangles ?? null,
+    geometries: s.geometries ?? null,
+    textures: s.textures ?? null,
+    programs: s.programs ?? null,
+    meshCount: s.meshCount ?? null,
+    jsHeapMb: typeof gs.heapMb === 'number' && gs.heapMb > 0 ? Math.round(gs.heapMb * 10) / 10 : null,
+    speed: gs.speed ?? null,
+    grabbed: gs.grabbed ?? null,
+  };
+}
+
+async function main() {
+  startedByScript = await ensureServer();
+  const results = { budgets: BUDGETS, textureMemMbEstimate: Math.round(textureMemMb * 10) / 10, samples: [], startedByScript };
+
+  await cli(['browser', 'reload', '--input-json', '{}'], 60000).catch(() => {});
+  await sleep(4000);
+  const entity = await gameStateEntity();
+  await cli(['xr', 'enter', '--input-json', '{}']);
+  await cli(['xr', 'set-input-mode', '--input-json', JSON.stringify({ mode: 'controller' })]);
+  await sleep(2000);
+  results.samples.push(await sample('xr-start', entity));
+
+  // Fixed flying path: grip at the broom handle, squeeze, push forward.
+  await cli(['xr', 'set-transform', '--input-json', JSON.stringify({ device: 'controller-right', position: { x: 0.1, y: 0.95, z: -0.5 } })]);
+  await cli(['xr', 'set-gamepad-state', '--input-json', JSON.stringify({ device: 'controller-right', buttons: [{ index: 1, value: 1, touched: true }] })]);
+  await sleep(2000);
+  await cli(['xr', 'set-transform', '--input-json', JSON.stringify({ device: 'controller-right', position: { x: 0.1, y: 0.95, z: -0.85 } })]);
+  await sleep(3000);
+  const flying = await sample('flying-full-speed', entity);
+  results.samples.push(flying);
+  if (!flying.grabbed) console.log('perf: WARN flying sample was not grabbed (path broken?)');
+
+  await cli(['xr', 'set-gamepad-state', '--input-json', JSON.stringify({ device: 'controller-right', buttons: [{ index: 1, value: 0, touched: false }] })]).catch(() => {});
+
+  console.log('\n| sample | draw calls | triangles | geometries | textures | programs | JS heap MB |');
+  console.log('| --- | --- | --- | --- | --- | --- | --- |');
+  for (const s of results.samples) {
+    console.log(`| ${s.name} | ${s.calls} | ${s.triangles} | ${s.geometries} | ${s.textures} | ${s.programs} | ${s.jsHeapMb ?? 'n/a'} |`);
+  }
+  console.log(`| texture memory (est.) | ${textureMemMb.toFixed(1)} MB | budget ${BUDGETS.textureMemMb} MB |`);
+
+  const maxCalls = Math.max(...results.samples.map((s) => s.calls ?? 0));
+  const maxTris = Math.max(...results.samples.map((s) => s.triangles ?? 0));
+  const failures = [];
+  if (maxCalls > BUDGETS.drawCalls) failures.push(`draw calls ${maxCalls} > ${BUDGETS.drawCalls}`);
+  if (maxTris > BUDGETS.triangles) failures.push(`triangles ${maxTris} > ${BUDGETS.triangles}`);
+  if (textureMemMb > BUDGETS.textureMemMb) failures.push(`texture memory ${textureMemMb.toFixed(1)} MB > ${BUDGETS.textureMemMb} MB`);
+
+  results.failures = failures;
+  writeFileSync('perf-results.json', JSON.stringify(results, null, 2));
+  console.log('perf: wrote perf-results.json');
+  if (failures.length) {
+    console.log('perf: BUDGET OVERRUN: ' + failures.join('; '));
+    process.exitCode = 1;
+  } else {
+    console.log('perf: within budget');
+  }
+}
+
+try {
+  await main();
+} finally {
+  if (startedByScript) {
+    console.log('perf: stopping dev server started by this script');
+    await cli(['dev', 'down'], 60000).catch(() => {});
+  }
+}

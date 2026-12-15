@@ -29,14 +29,16 @@ export const HAND_PROFILE_PATH =
 export const HAND_MESH_TIMEOUT_SEC = 4;
 
 export function createHandMaterial(): THREE.MeshPhysicalMaterial {
+  // NOTE: no `transmission` — on Quest 2 a transmissive material forces
+  // an extra scene render into a transmission buffer every frame. Plain
+  // translucency plus the fresnel rim below reads the same at a fraction
+  // of the cost.
   const material = new THREE.MeshPhysicalMaterial({
     color: 0xd7e6f5,
     metalness: 0,
     roughness: 0.22,
     transparent: true,
     opacity: 0.34,
-    transmission: 0.35,
-    thickness: 0.4,
     depthWrite: false,
     side: THREE.DoubleSide,
     emissive: 0x7fb2e0,
@@ -130,80 +132,150 @@ export const FALLBACK_JOINTS = [
 // group is parented to the rig by the caller; update() takes joint
 // positions already converted into that parent's space (name ->
 // THREE.Vector3) and stretches segments between them.
+// PERF: this used to be 49 separate Meshes per hand (24 segment
+// cylinders + 25 joint spheres) — the two 49-mesh groups that pushed
+// XR draw calls to ~182. It is now two InstancedMeshes (segments and
+// joints); update() packs the visible instances at the front and sets
+// `.count`, so a missing joint just drops its instance.
 export function createFallbackHand(material: Material): { group: Group; update: (positions: Record<string, THREE.Vector3>) => boolean } {
   const group = new THREE.Group();
-  const segments = FALLBACK_SEGMENTS.map(([a, b]) => {
-    const mesh = new THREE.Mesh(new THREE.CylinderGeometry(0.009, 0.009, 1, 8), material);
-    mesh.frustumCulled = false;
-    mesh.renderOrder = 20;
-    group.add(mesh);
-    return { mesh, a, b };
-  });
-  const joints = FALLBACK_JOINTS.map((name) => {
-    const mesh = new THREE.Mesh(new THREE.SphereGeometry(0.011, 10, 8), material);
-    mesh.frustumCulled = false;
-    mesh.renderOrder = 20;
-    group.add(mesh);
-    return { mesh, name };
-  });
+  const segMesh = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.009, 0.009, 1, 8), material, FALLBACK_SEGMENTS.length);
+  segMesh.frustumCulled = false;
+  segMesh.renderOrder = 20;
+  segMesh.count = 0;
+  group.add(segMesh);
+  const jointMesh = new THREE.InstancedMesh(new THREE.SphereGeometry(0.011, 10, 8), material, FALLBACK_JOINTS.length);
+  jointMesh.frustumCulled = false;
+  jointMesh.renderOrder = 20;
+  jointMesh.count = 0;
+  group.add(jointMesh);
   const up = new THREE.Vector3(0, 1, 0);
   const dir = new THREE.Vector3();
   const mid = new THREE.Vector3();
+  const dummy = new THREE.Object3D();
   function update(positions: Record<string, THREE.Vector3>): boolean {
+    let segCount = 0;
     let any = false;
-    for (const s of segments) {
-      const a = positions[s.a];
-      const b = positions[s.b];
-      if (!a || !b) { s.mesh.visible = false; continue; }
+    for (const [aName, bName] of FALLBACK_SEGMENTS) {
+      const a = positions[aName!];
+      const b = positions[bName!];
+      if (!a || !b) continue;
       dir.copy(b).sub(a);
       const len = dir.length();
-      if (len < 1e-6) { s.mesh.visible = false; continue; }
+      if (len < 1e-6) continue;
       any = true;
-      s.mesh.visible = true;
       mid.copy(a).add(b).multiplyScalar(0.5);
-      s.mesh.position.copy(mid);
-      s.mesh.quaternion.setFromUnitVectors(up, dir.multiplyScalar(1 / len));
-      s.mesh.scale.set(1, len, 1);
+      dummy.position.copy(mid);
+      dummy.quaternion.setFromUnitVectors(up, dir.multiplyScalar(1 / len));
+      dummy.scale.set(1, len, 1);
+      dummy.updateMatrix();
+      segMesh.setMatrixAt(segCount++, dummy.matrix);
     }
-    for (const j of joints) {
-      const p = positions[j.name];
-      j.mesh.visible = !!p;
-      if (p) { any = true; j.mesh.position.copy(p); }
+    segMesh.count = segCount;
+    if (segCount > 0) segMesh.instanceMatrix.needsUpdate = true;
+    let jointCount = 0;
+    for (const name of FALLBACK_JOINTS) {
+      const p = positions[name];
+      if (!p) continue;
+      dummy.position.copy(p);
+      dummy.quaternion.identity();
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      jointMesh.setMatrixAt(jointCount++, dummy.matrix);
     }
+    jointMesh.count = jointCount;
+    if (jointCount > 0) jointMesh.instanceMatrix.needsUpdate = true;
     group.visible = any;
     return any;
   }
   return { group, update };
 }
 
+// Merge small indexed geometries (position/normal/uv) into one
+// non-indexed BufferGeometry, each pre-transformed by its matrix.
+// Hand-rolled so the grip hand is a single draw call without pulling
+// the three addons graph into the bundle.
+function mergeTransformedGeometries(parts: { geo: THREE.BufferGeometry; matrix: THREE.Matrix4 }[]): THREE.BufferGeometry {
+  let total = 0;
+  const chunks: { pos: Float32Array; nor: Float32Array; uv: Float32Array }[] = [];
+  const v = new THREE.Vector3();
+  const nm = new THREE.Matrix3();
+  for (const part of parts) {
+    const g = part.geo.index ? part.geo.toNonIndexed() : part.geo;
+    nm.getNormalMatrix(part.matrix);
+    const pa = g.attributes.position as THREE.BufferAttribute;
+    const na = g.attributes.normal as THREE.BufferAttribute;
+    const ua = g.attributes.uv as THREE.BufferAttribute | undefined;
+    const count = pa.count;
+    const pos = new Float32Array(count * 3);
+    const nor = new Float32Array(count * 3);
+    const uv = new Float32Array(count * 2);
+    for (let i = 0; i < count; i++) {
+      v.fromBufferAttribute(pa, i).applyMatrix4(part.matrix);
+      pos[i * 3] = v.x; pos[i * 3 + 1] = v.y; pos[i * 3 + 2] = v.z;
+      v.fromBufferAttribute(na, i).applyMatrix3(nm).normalize();
+      nor[i * 3] = v.x; nor[i * 3 + 1] = v.y; nor[i * 3 + 2] = v.z;
+      if (ua) { uv[i * 2] = ua.getX(i); uv[i * 2 + 1] = ua.getY(i); }
+    }
+    chunks.push({ pos, nor, uv });
+    total += count;
+  }
+  const pos = new Float32Array(total * 3);
+  const nor = new Float32Array(total * 3);
+  const uv = new Float32Array(total * 2);
+  let off = 0;
+  for (const c of chunks) {
+    pos.set(c.pos, off * 3);
+    nor.set(c.nor, off * 3);
+    uv.set(c.uv, off * 2);
+    off += c.pos.length / 3;
+  }
+  const out = new THREE.BufferGeometry();
+  out.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  out.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+  out.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  return out;
+}
+
+function partMatrix(px: number, py: number, pz: number, rx: number, ry: number, rz: number, sx: number, sy: number, sz: number): THREE.Matrix4 {
+  const m = new THREE.Matrix4();
+  const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(rx, ry, rz));
+  m.compose(new THREE.Vector3(px, py, pz), q, new THREE.Vector3(sx, sy, sz));
+  return m;
+}
+
 // Procedural curled-fist hand for controller grips, in grip space:
 // a flattened palm, four curled fingers (torus arcs wrapping the grip)
 // and a thumb capsule. side 'left'|'right' mirrors the thumb across.
+// PERF: all parts are merged into ONE mesh (was 10 meshes per hand).
 export function createGripHand(side: string, material: Material): Group {
   const group = new THREE.Group();
-  const palm = new THREE.Mesh(new THREE.SphereGeometry(0.045, 14, 10), material);
-  palm.scale.set(1.15, 0.62, 1.5);
-  palm.position.set(0, -0.028, 0.045);
-  palm.renderOrder = 20;
-  group.add(palm);
+  const parts: { geo: THREE.BufferGeometry; matrix: THREE.Matrix4 }[] = [];
+  parts.push({
+    geo: new THREE.SphereGeometry(0.045, 14, 10),
+    matrix: partMatrix(0, -0.028, 0.045, 0, 0, 0, 1.15, 0.62, 1.5),
+  });
   // Curled fingers: partial tori around the grip axis (Z), stacked
   // along Z like fingers wrapped round a handle pointing forward.
   for (let i = 0; i < 4; i++) {
-    const finger = new THREE.Mesh(new THREE.TorusGeometry(0.034, 0.0115, 8, 14, 3.9), material);
-    finger.position.set(0, 0.004, -0.018 + i * 0.023);
-    finger.rotation.z = 2.25; // opening of the arc faces the palm side
-    finger.renderOrder = 20;
-    group.add(finger);
-    const knuckle = new THREE.Mesh(new THREE.SphereGeometry(0.0135, 10, 8), material);
-    knuckle.position.set(0, 0.038, -0.018 + i * 0.023);
-    knuckle.renderOrder = 20;
-    group.add(knuckle);
+    const z = -0.018 + i * 0.023;
+    parts.push({
+      geo: new THREE.TorusGeometry(0.034, 0.0115, 8, 14, 3.9),
+      matrix: partMatrix(0, 0.004, z, 0, 0, 2.25, 1, 1, 1),
+    });
+    parts.push({
+      geo: new THREE.SphereGeometry(0.0135, 10, 8),
+      matrix: partMatrix(0, 0.038, z, 0, 0, 0, 1, 1, 1),
+    });
   }
-  const thumb = new THREE.Mesh(new THREE.CapsuleGeometry(0.012, 0.045, 4, 8), material);
   const thumbSide = side === 'left' ? -1 : 1;
-  thumb.position.set(thumbSide * 0.045, -0.008, -0.01);
-  thumb.rotation.set(0.5, 0, thumbSide * -0.9);
-  thumb.renderOrder = 20;
-  group.add(thumb);
+  parts.push({
+    geo: new THREE.CapsuleGeometry(0.012, 0.045, 4, 8),
+    matrix: partMatrix(thumbSide * 0.045, -0.008, -0.01, 0.5, 0, thumbSide * -0.9, 1, 1, 1),
+  });
+  const merged = new THREE.Mesh(mergeTransformedGeometries(parts), material);
+  merged.renderOrder = 20;
+  merged.frustumCulled = false;
+  group.add(merged);
   return group;
 }

@@ -1,0 +1,36 @@
+{
+  "budgets": {
+    "drawCalls": 100,
+    "triangles": 250000,
+    "textureMemMb": 64
+  },
+  "textureMemMbEstimate": 17.7,
+  "samples": [
+    {
+      "name": "xr-start",
+      "calls": 56,
+      "triangles": 78002,
+      "geometries": 26,
+      "textures": 9,
+      "programs": 22,
+      "meshCount": 43,
+      "jsHeapMb": 166,
+      "speed": 0,
+      "grabbed": false
+    },
+    {
+      "name": "flying-full-speed",
+      "calls": 56,
+      "triangles": 78002,
+      "geometries": 26,
+      "textures": 9,
+      "programs": 22,
+      "meshCount": 43,
+      "jsHeapMb": 121.5,
+      "speed": 13.999994277954102,
+      "grabbed": true
+    }
+  ],
+  "startedByScript": true,
+  "failures": []
+}

@@ -7,10 +7,10 @@
 // pitch volume. Its top flee speed is below the player's top speed
 // (flight.js MAX_SPEED = 14 m/s) so it can be caught by good flying.
 
-export const FLEE_RADIUS = 8;
-export const WANDER_SPEED = 6;
-export const FLEE_SPEED = 11.5;
-export const MAX_SPEED = 12;
+export const FLEE_RADIUS = 9;
+export const WANDER_SPEED = 7.0;
+export const FLEE_SPEED = 11.4;
+export const MAX_SPEED = 12.2;
 export const HOVER_SPEED = 0.6;
 export const BOUNDS = { x: 52, z: 19, minY: 1.5, maxY: 22 };
 export const HOVER_EVERY_MIN = 9; // seconds between hover chances (wander)
@@ -79,10 +79,10 @@ export function wanderTarget(state: SnitchState, t: number, out: Vec3Like): Vec3
 }
 
 function pickJink(state: SnitchState, rng: () => number): void {
-  state.jink.x = (rng() * 2 - 1) * 0.85;
-  state.jink.y = (rng() * 2 - 1) * 0.45;
-  state.jink.z = (rng() * 2 - 1) * 0.85;
-  state.jinkTimer = 0.35 + rng() * 0.45;
+  state.jink.x = (rng() * 2 - 1) * 0.55;
+  state.jink.y = (rng() * 2 - 1) * 0.3;
+  state.jink.z = (rng() * 2 - 1) * 0.55;
+  state.jinkTimer = 0.5 + rng() * 0.5;
 }
 
 // Steer velocity toward `desired` speed vector with an exponential
@@ -164,11 +164,16 @@ export function stepSnitch(state: SnitchState, playerPos: Vec3Like, dt: number, 
     if (state.jinkTimer <= 0) pickJink(state, rng);
     const inv = distToPlayer > 1e-6 ? 1 / distToPlayer : 0;
     // Away from the player plus a strong random jink, biased to keep
-    // flying inside the volume (steer back toward the centre near walls).
-    const centrePull = 0.04;
-    let fx = dx * inv + state.jink.x - state.pos.x * centrePull * 0.1;
+    // flying inside the volume. Near the boundary the centre bias
+    // grows so the snitch turns inward instead of sliding along the
+    // wall at full flee speed (which made some seeds uncatchable:
+    // the pursuer had to match tangential speed while turning).
+    const eb = (state.pos.x * state.pos.x) / (BOUNDS.x * BOUNDS.x) +
+      (state.pos.z * state.pos.z) / (BOUNDS.z * BOUNDS.z);
+    const centrePull = eb > 0.64 ? 0.02 : 0.004;
+    let fx = dx * inv + state.jink.x - state.pos.x * centrePull;
     let fy = dy * inv * 0.7 + state.jink.y;
-    let fz = dz * inv + state.jink.z - state.pos.z * centrePull * 0.1;
+    let fz = dz * inv + state.jink.z - state.pos.z * centrePull;
     const fl = Math.hypot(fx, fy, fz) || 1;
     // Scale the flee direction up to full flee speed (steer() only caps).
     const burst = (FLEE_SPEED * (0.75 + 0.25 * rng())) / fl;

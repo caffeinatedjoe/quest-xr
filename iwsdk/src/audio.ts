@@ -3,7 +3,7 @@
 // follows the snitch. The context is created/resumed on a user gesture
 // by the caller (session start / pointer down).
 
-export function createAudio(): { ensure: () => boolean; startBuzz: () => void; stopBuzz: () => void; setBuzzPosition: (x: number, y: number, z: number) => void; updateListener: (position: {x:number;y:number;z:number}, forward: {x:number;y:number;z:number}, up: {x:number;y:number;z:number}) => void; chime: () => void } {
+export function createAudio(): { ensure: () => boolean; startBuzz: () => void; stopBuzz: () => void; setBuzzPosition: (x: number, y: number, z: number) => void; updateListener: (position: {x:number;y:number;z:number}, forward: {x:number;y:number;z:number}, up: {x:number;y:number;z:number}) => void; chime: () => void; bludgerCue: () => void; bludgerThud: () => void } {
   let ctx: AudioContext | null = null;
   let buzzOsc: OscillatorNode | null = null;
   let buzzGain: GainNode | null = null;
@@ -149,5 +149,50 @@ export function createAudio(): { ensure: () => boolean; startBuzz: () => void; s
     }
   }
 
-  return { ensure, startBuzz, stopBuzz, setBuzzPosition, updateListener, chime };
+  // Bludger lock-on cue: a descending two-note whistle so the player
+  // hears the dive coming before (or as) the ball visibly banks in.
+  function bludgerCue(): void {
+    if (!ensure() || !ctx) return;
+    try {
+      const t0 = ctx.currentTime;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(1900, t0);
+      osc.frequency.exponentialRampToValueAtTime(700, t0 + 0.55);
+      gain.gain.setValueAtTime(0.0001, t0);
+      gain.gain.exponentialRampToValueAtTime(0.16, t0 + 0.08);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.65);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(t0);
+      osc.stop(t0 + 0.7);
+    } catch (err) {
+      /* ignore */
+    }
+  }
+
+  // Bludger hit: a short low thump.
+  function bludgerThud(): void {
+    if (!ensure() || !ctx) return;
+    try {
+      const t0 = ctx.currentTime;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(160, t0);
+      osc.frequency.exponentialRampToValueAtTime(55, t0 + 0.22);
+      gain.gain.setValueAtTime(0.0001, t0);
+      gain.gain.exponentialRampToValueAtTime(0.3, t0 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.3);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(t0);
+      osc.stop(t0 + 0.35);
+    } catch (err) {
+      /* ignore */
+    }
+  }
+
+  return { ensure, startBuzz, stopBuzz, setBuzzPosition, updateListener, chime, bludgerCue, bludgerThud };
 }

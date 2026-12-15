@@ -7,14 +7,14 @@ import * as THREE from '@iwsdk/core';
 import type { Group, Line, Points } from '@iwsdk/core';
 import type { Vec3Like } from './flight.js';
 
-export const SNITCH_RADIUS = 0.04; // 8 cm diameter
+export const SNITCH_RADIUS = 0.052; // ~10 cm across, enlarged slightly so it reads at chase distance
 // Glow sprite sizing: base size up close, then growing with distance to
 // the camera so the snitch keeps a minimum apparent size (~1 degree) at
 // range instead of shrinking to a sub-pixel dot. Clamped so it never
 // balloons. Pure and exported for testing.
-export const GLOW_BASE_SCALE = 0.4;
-export const GLOW_SCALE_PER_METER = 0.018;
-export const GLOW_MAX_SCALE = 2.0;
+export const GLOW_BASE_SCALE = 0.55;
+export const GLOW_SCALE_PER_METER = 0.022;
+export const GLOW_MAX_SCALE = 2.4;
 export function glowScaleForDistance(distanceM: number): number {
   const d = distanceM > 0 ? distanceM : 0;
   const scaled = d * GLOW_SCALE_PER_METER;
@@ -46,30 +46,44 @@ function makeGlowTexture() {
 export function buildSnitch(): { group: Group; trail: Line; burst: Points; update: (pos: Vec3Like, dt: number, time: number, camPos?: Vec3Like) => void; triggerBurst: (pos: Vec3Like) => void; resetTrail: (pos: Vec3Like) => void } {
   const group = new THREE.Group();
 
+  // Walnut-like body: squashed sphere with a fine equatorial groove
+  // (a thin darker torus hugging the equator), gold with a soft glow.
+  const bodyGeo = new THREE.SphereGeometry(SNITCH_RADIUS, 24, 18);
+  bodyGeo.scale(1, 0.8, 1);
   const body = new THREE.Mesh(
-    new THREE.SphereGeometry(SNITCH_RADIUS, 20, 14),
+    bodyGeo,
     new THREE.MeshStandardMaterial({
-      color: 0xd4af37,
-      metalness: 1,
-      roughness: 0.25,
-      emissive: 0x664d00,
+      color: 0xe0aa3e,
+      metalness: 0.9,
+      roughness: 0.32,
+      emissive: 0x8a6508,
+      emissiveIntensity: 0.55,
     })
   );
   group.add(body);
+  const groove = new THREE.Mesh(
+    new THREE.TorusGeometry(SNITCH_RADIUS * 0.99, 0.004, 6, 24),
+    new THREE.MeshStandardMaterial({ color: 0x8a6d1f, metalness: 1, roughness: 0.4 })
+  );
+  groove.rotation.x = Math.PI / 2;
+  groove.scale.set(1, 1, 0.8);
+  group.add(groove);
 
   // Wings: planes pivoted at the body so rotation.z flaps them.
   const wingMat = new THREE.MeshBasicMaterial({
-    color: 0xdfe6ee,
+    color: 0xeef2f8,
     transparent: true,
-    opacity: 0.75,
+    opacity: 0.95,
     side: THREE.DoubleSide,
+    depthWrite: false,
   });
-  const wingGeo = new THREE.PlaneGeometry(0.17, 0.055);
-  wingGeo.translate(0.085, 0, 0); // pivot at the inner edge
+  const wingGeo = new THREE.PlaneGeometry(0.34, 0.115);
+  wingGeo.scale(1, 1, 1);
+  wingGeo.translate(0.17, 0, 0); // pivot at the inner edge
   const wingL = new THREE.Mesh(wingGeo, wingMat);
-  wingL.position.set(-0.02, 0.02, 0);
+  wingL.position.set(-0.03, 0.028, 0);
   const wingR = new THREE.Mesh(wingGeo, wingMat);
-  wingR.position.set(0.02, 0.02, 0);
+  wingR.position.set(0.03, 0.028, 0);
   wingR.scale.x = -1;
   group.add(wingL);
   group.add(wingR);

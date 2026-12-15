@@ -33,6 +33,7 @@ import {
   CanvasTexture,
   CircleGeometry,
   DoubleSide,
+  SRGBColorSpace,
 } from '@iwsdk/core';
 import {
   MAX_SPEED,
@@ -74,6 +75,17 @@ import { buildPitch } from './pitch.js';
 import { buildBroom, BROOM_TIP_Z } from './broom.js';
 import { buildSnitch } from './snitch.js';
 import { createStartPanel, createBroomHud, createCaughtPanel } from './hud.js';
+import {
+  createBludgerAI,
+  stepBludger,
+  registerHit,
+  knockbackVelocity,
+  HIT_RADIUS,
+  MODE_TELEGRAPH,
+} from './bludger-ai.js';
+import type { BludgerState } from './bludger-ai.js';
+import { buildBludger } from './bludger.js';
+import { buildAiPlayers } from './ai-players.js';
 import { createAudio } from './audio.js';
 import { GameState } from './game-component.js';
 
@@ -120,6 +132,24 @@ export class QuidditchSystem extends createSystem({}) {
   private audio!: ReturnType<typeof createAudio>;
   private handMaterial!: ReturnType<typeof createHandMaterial>;
   private stateEntity: import('@iwsdk/core').Entity | null = null;
+
+  // Bludgers + hit reaction (knockback, slowdown, yaw wobble).
+  private bludgers: BludgerState[] = [];
+  private bludgerMeshes: Mesh[] = [];
+  private bludgerRng: () => number = createRng(4242);
+  private knockVel = new Vector3();
+  private slowTimer = 0;
+  private wobbleTimer = 0;
+  private bludgerHitCount = 0;
+  private aiPlayers: ReturnType<typeof buildAiPlayers> | null = null;
+
+  // ?perf=1 head-locked FPS overlay (off unless requested).
+  private perfEnabled = false;
+  private perfPanel: Mesh | null = null;
+  private perfCtx: CanvasRenderingContext2D | null = null;
+  private perfTexture: CanvasTexture | null = null;
+  private perfTimer = 0;
+  private fpsEmaMs = 16.7;
 
   // Hands: our translucent grip hands parented to IWSDK grip spaces;
   // tracked-hand visuals are IWSDK's, restyled translucent in place.
@@ -174,6 +204,7 @@ export class QuidditchSystem extends createSystem({}) {
   private dummy = new Object3D();
   private broomDirV = new Vector3(0, 0, -1);
   private steeringGrabRigPos = new Vector3();
+  private plainKnock: Vec3Like = { x: 0, y: 0, z: 0 };
   private plainPos: Vec3Like = { x: 0, y: 0, z: 0 };
   private plainVel: Vec3Like = { x: 0, y: 0, z: 0 };
   private plainFwd: Vec3Like = { x: 0, y: 0, z: -1 };
@@ -194,8 +225,19 @@ export class QuidditchSystem extends createSystem({}) {
     this.sceneRef = this.world.scene;
     this.rendererRef = this.world.renderer;
     this.rendererRef.toneMapping = NoToneMapping;
+    // Quest 2 render tuning (must be set before a session starts):
+    // native framebuffer scale, medium fixed foveation. The ?perf=1
+    // overlay shows the real frame rate on a headset so this can be
+    // tuned there (see docs/perf.md).
+    try {
+      this.rendererRef.xr.setFramebufferScaleFactor(1.0);
+      this.rendererRef.xr.setFoveation(0.6);
+    } catch {
+      /* emulator without XR framebuffer control */
+    }
     const params = new URLSearchParams(window.location.search);
     this.viewMode = params.get('view');
+    this.perfEnabled = params.get('perf') === '1';
     this.cameraRef.rotation.order = 'YXZ';
 
     for (let i = 0; i < 2; i++) {
@@ -230,9 +272,30 @@ export class QuidditchSystem extends createSystem({}) {
     this.sceneRef.add(this.snitchVisual.group);
     this.sceneRef.add(this.snitchVisual.trail);
     this.sceneRef.add(this.snitchVisual.burst);
+    // Far random spawn (was a fixed point 5 m from the player, which
+    // made the first catch a 2 s formality — see docs/perf.md tuning).
     this.snitch = createSnitchAI({ x: 2, y: 4, z: -6 });
+    respawnSnitch(this.snitch, this.snitchRng);
     this.snitchVisual.resetTrail(this.snitch.pos);
     this.snitchVisual.group.position.set(this.snitch.pos.x, this.snitch.pos.y, this.snitch.pos.z);
+
+    // Two Bludgers, staggered first locks (pure math in bludger-ai.ts).
+    this.bludgers = [
+      createBludgerAI({ x: -22, y: 11, z: 9 }, 12, 0.3),
+      createBludgerAI({ x: 24, y: 9, z: -10 }, 20, 2.1),
+    ];
+    for (const b of this.bludgers) {
+      const mesh = buildBludger();
+      mesh.position.set(b.pos.x, b.pos.y, b.pos.z);
+      mesh.visible = !this.viewMode;
+      this.sceneRef.add(mesh);
+      this.bludgerMeshes.push(mesh);
+    }
+
+    // Atmosphere flyers (chasers/keeper/quaffle): 2 draw calls.
+    this.aiPlayers = buildAiPlayers();
+    this.aiPlayers.group.visible = !this.viewMode;
+    this.sceneRef.add(this.aiPlayers.group);
 
     // Panels.
     this.startPanel = createStartPanel();
@@ -279,6 +342,23 @@ export class QuidditchSystem extends createSystem({}) {
     this.blobShadow.rotation.x = -Math.PI / 2;
     this.blobShadow.position.y = 0.03;
     this.sceneRef.add(this.blobShadow);
+
+    // ?perf=1 overlay: small head-locked panel, bottom of view.
+    if (this.perfEnabled) {
+      const canvas = document.createElement('canvas');
+      canvas.width = 512;
+      canvas.height = 170;
+      this.perfCtx = canvas.getContext('2d')!;
+      this.perfTexture = new CanvasTexture(canvas);
+      this.perfTexture.colorSpace = SRGBColorSpace;
+      this.perfPanel = new Mesh(
+        new PlaneGeometry(0.54, 0.18),
+        new MeshBasicMaterial({ map: this.perfTexture, transparent: true, depthTest: false, depthWrite: false })
+      );
+      this.perfPanel.position.set(0, -0.42, -0.85);
+      this.perfPanel.renderOrder = 997;
+      this.cameraRef.add(this.perfPanel);
+    }
 
     this.audio = createAudio();
     this.handMaterial = createHandMaterial();
@@ -641,6 +721,8 @@ export class QuidditchSystem extends createSystem({}) {
   update(delta: number): void {
     const dt = Math.min(Math.max(delta, 0), 0.05);
     this.simTime += dt;
+    if (dt > 0) this.fpsEmaMs += (dt * 1000 - this.fpsEmaMs) * 0.05;
+    if (this.slowTimer > 0) this.slowTimer -= dt;
     const presenting = this.world.session != null;
 
     // XR session transitions: entering starts stationary (source
@@ -798,16 +880,27 @@ export class QuidditchSystem extends createSystem({}) {
       if (this.keys.has('ArrowDown')) pitchInput = -30;
     }
 
+    // Bludger hit: brief slowdown (never a stop, never death).
+    if (this.slowTimer > 0) targetSpeed *= 0.45;
     this.speedSmooth = smooth(this.speedSmooth, targetSpeed, dt, SPEED_SMOOTHNESS);
     this.turnSmooth = smooth(this.turnSmooth, targetTurn, dt, TURN_SMOOTHNESS);
     if (!this.viewMode) {
       this.rig.rotation.y -= ((this.turnSmooth * Math.PI) / 180) * dt;
+      // Hit wobble: yaw oscillation only — the horizon never rolls.
+      if (this.wobbleTimer > 0) {
+        this.wobbleTimer -= dt;
+        const wob = Math.sin(this.simTime * 9) * 0.55 * Math.max(0, this.wobbleTimer / 0.9);
+        this.rig.rotation.y += wob * dt;
+      }
       flightVelocity(this.plainFwd, pitchInput, this.speedSmooth, this.plainVel);
-      this.plainPos.x = this.rig.position.x + this.plainVel.x * dt;
-      this.plainPos.y = this.rig.position.y + this.plainVel.y * dt;
-      this.plainPos.z = this.rig.position.z + this.plainVel.z * dt;
+      this.plainPos.x = this.rig.position.x + this.plainVel.x * dt + this.knockVel.x * dt;
+      this.plainPos.y = this.rig.position.y + this.plainVel.y * dt + this.knockVel.y * dt;
+      this.plainPos.z = this.rig.position.z + this.plainVel.z * dt + this.knockVel.z * dt;
       applySoftBounds(this.plainPos, this.plainVel, null, RIG_BOUNDS);
       this.rig.position.set(this.plainPos.x, this.plainPos.y, this.plainPos.z);
+      // Knockback decays exponentially (no per-frame allocation).
+      const knockDecay = Math.exp(-3.2 * dt);
+      this.knockVel.multiplyScalar(knockDecay);
     }
 
     if (!this.held && !presenting) {
@@ -891,6 +984,46 @@ export class QuidditchSystem extends createSystem({}) {
       if (caught) this.onCatch();
     }
 
+    // Bludgers: stalk, telegraph (sound cue + visible bank-in), chase,
+    // cooldown. A hit is a knockback + slowdown + yaw wobble only.
+    if (!this.viewMode) {
+      this.plainVel.x += this.knockVel.x;
+      this.plainVel.y += this.knockVel.y;
+      this.plainVel.z += this.knockVel.z;
+      for (let bi = 0; bi < this.bludgers.length; bi++) {
+        const b = this.bludgers[bi]!;
+        const mesh = this.bludgerMeshes[bi]!;
+        stepBludger(b, this.plainHead, this.plainVel, dt, this.bludgerRng);
+        if (b.justLocked) this.audio.bludgerCue();
+        mesh.position.set(b.pos.x, b.pos.y, b.pos.z);
+        mesh.rotation.x += dt * 2.5;
+        mesh.rotation.z += dt * 1.7;
+        if (b.mode === MODE_TELEGRAPH) {
+          const pulse = 1 + 0.22 * Math.sin(this.simTime * 18);
+          mesh.scale.set(pulse, pulse, pulse);
+        } else {
+          mesh.scale.set(1, 1, 1);
+        }
+        const dx = b.pos.x - this.plainHead.x;
+        const dy = b.pos.y - this.plainHead.y;
+        const dz = b.pos.z - this.plainHead.z;
+        // Only a telegraphed/chasing dive can hit: a stalking ball that
+        // happens to cross the player, or one already cooling down after
+        // a hit, never counts again.
+        if ((b.mode === MODE_TELEGRAPH || b.mode === 'chase') && dx * dx + dy * dy + dz * dz < HIT_RADIUS * HIT_RADIUS) {
+          registerHit(b, this.bludgerRng);
+          const kv = knockbackVelocity(b.vel, this.plainKnock);
+          this.knockVel.set(kv.x, kv.y, kv.z);
+          this.slowTimer = 1.2;
+          this.wobbleTimer = 0.9;
+          this.bludgerHitCount++;
+          this.audio.bludgerThud();
+        }
+      }
+    }
+
+    if (this.aiPlayers && !this.viewMode) this.aiPlayers.update(this.simTime);
+
     this.blobShadow.position.x = this.rig.position.x;
     this.blobShadow.position.z = this.rig.position.z;
     const shadowScale = 1 + this.rig.position.y * 0.05;
@@ -910,6 +1043,37 @@ export class QuidditchSystem extends createSystem({}) {
       this.broomHud.update(t, this.bestSec, this.speedSmooth);
     }
 
+    if (this.perfEnabled && this.perfCtx && this.perfTexture) {
+      this.perfTimer -= dt;
+      if (this.perfTimer <= 0) {
+        this.perfTimer = 0.25;
+        const ctx = this.perfCtx;
+        ctx.clearRect(0, 0, 512, 170);
+        ctx.fillStyle = 'rgba(8,10,14,0.78)';
+        ctx.beginPath();
+        ctx.roundRect(6, 6, 500, 158, 24);
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(255,215,120,0.8)';
+        ctx.lineWidth = 4;
+        ctx.stroke();
+        const fps = this.fpsEmaMs > 0 ? 1000 / this.fpsEmaMs : 0;
+        ctx.textAlign = 'left';
+        ctx.fillStyle = '#ffd777';
+        ctx.font = '700 52px system-ui, sans-serif';
+        ctx.fillText(fps.toFixed(0) + ' fps', 28, 66);
+        ctx.fillStyle = '#ffffff';
+        ctx.font = '500 40px system-ui, sans-serif';
+        ctx.fillText(this.fpsEmaMs.toFixed(1) + ' ms/frame', 28, 118);
+        ctx.font = '500 34px system-ui, sans-serif';
+        ctx.fillStyle = '#9fd8ff';
+        ctx.fillText(
+          this.rendererRef.info.render.calls + ' calls · ' + Math.round(this.rendererRef.info.render.triangles / 1000) + 'k tris',
+          28, 156,
+        );
+        this.perfTexture.needsUpdate = true;
+      }
+    }
+
     if (this.stateEntity) {
       this.stateEntity.setValue(GameState, 'speed', this.speedSmooth);
       this.stateEntity.setValue(GameState, 'grabbed', this.held);
@@ -920,6 +1084,26 @@ export class QuidditchSystem extends createSystem({}) {
       this.stateEntity.setValue(GameState, 'rigPosY', this.rig.position.y);
       this.stateEntity.setValue(GameState, 'rigPosZ', this.rig.position.z);
       this.stateEntity.setValue(GameState, 'drawCalls', this.rendererRef.info.render.calls);
+      this.stateEntity.setValue(GameState, 'triangles', this.rendererRef.info.render.triangles);
+      this.stateEntity.setValue(GameState, 'geometries', this.rendererRef.info.memory.geometries);
+      this.stateEntity.setValue(GameState, 'textures', this.rendererRef.info.memory.textures);
+      const mem = (performance as unknown as { memory?: { usedJSHeapSize: number } }).memory;
+      this.stateEntity.setValue(GameState, 'heapMb', mem ? mem.usedJSHeapSize / 1048576 : 0);
+      this.stateEntity.setValue(GameState, 'snitchX', this.snitch.pos.x);
+      this.stateEntity.setValue(GameState, 'snitchY', this.snitch.pos.y);
+      this.stateEntity.setValue(GameState, 'snitchZ', this.snitch.pos.z);
+      this.stateEntity.setValue(GameState, 'snitchAlive', this.snitchAlive);
+      this.stateEntity.setValue(GameState, 'roundTime', this.snitchAlive ? this.simTime - this.roundStart : this.lastCatchSec);
+      this.stateEntity.setValue(GameState, 'bludgerHits', this.bludgerHitCount);
+      const bm = this.bludgers[0]?.mode === 'chase' || this.bludgers[1]?.mode === 'chase' ? 2
+        : this.bludgers[0]?.mode === MODE_TELEGRAPH || this.bludgers[1]?.mode === MODE_TELEGRAPH ? 1 : 0;
+      this.stateEntity.setValue(GameState, 'bludgerMode', bm);
+      const bb = this.bludgers.find((b) => b.mode === 'chase') ?? this.bludgers[0];
+      if (bb) {
+        this.stateEntity.setValue(GameState, 'bludgerX', bb.pos.x);
+        this.stateEntity.setValue(GameState, 'bludgerY', bb.pos.y);
+        this.stateEntity.setValue(GameState, 'bludgerZ', bb.pos.z);
+      }
     }
   }
 }

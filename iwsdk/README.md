@@ -1,45 +1,62 @@
-# IWSDK App
+# VR Quidditch — Catch the Snitch (IWSDK port)
 
-This project uses `iwsdk.config.json` for declarative scene, asset, component,
-XR, and emulator configuration. Application systems remain explicit in
-`src/index.ts`.
+A Quest 2 VR Quidditch game built with IWSDK: you are the Seeker. Grab
+your broom, fly the pitch, and catch the Golden Snitch. Two Bludgers hunt
+you as you fly; a hit knocks you about but never ends the round. Ambient
+Chasers, a Keeper and the Quaffle loop the hoops for atmosphere. See
+`docs/research.md` for the rules research and film-look notes, and
+`docs/perf.md` for the performance gate.
 
 ```sh
 npm install
-npm run dev
+npm run dev        # CLI-managed dev server + managed browser
+npm run perf       # scripted Quest-budget benchmark (exits non-zero on overrun)
+npm test           # pure-math node tests (flight, snitch, bludger, gestures)
+npm run typecheck
+npm run build
 ```
 
-Use the Runtime and Editor controls in the managed browser to switch between
-the running experience and its authored scene.
+## Controls
 
-## Starter content
+XR (Quest controllers):
 
-The robot and welcome panel are small examples of authored scene content plus
-runtime systems. The robot turns toward the player's head and plays a sound
-when pressed. To remove the robot, delete its scene node, its `RobotSystem`
-registration from `src/index.ts` or `src/index.js`, and its `Robot` registration
-from `src/components.ts` or `src/components.js`; you can then delete the unused
-robot component and system files. To remove the welcome panel, delete its scene
-node and its `PanelSystem` registration from the application entry point.
+- **Grab the broom:** squeeze grip when a hand is near the handle. With
+  tracked hands, make a fist near the handle. Nothing moves until you
+  grab — you start stationary.
+- **Steer:** point the steering hand left/right of where it was at grab
+  to turn; tilt it up to climb, down to dive.
+- **Speed:** push the steering hand forward to speed up, pull back to
+  slow to a hover. Trigger adds a boost. Let go to hover.
+- **Catch:** touch the Snitch with a hand/grip or the broom tip.
 
-The robot stands on the second of three numbered stations. The first holds dark
-pieces you can grab and move, and the third holds a ring you can spin in place.
-The studio props (the plinths and the dark pieces, plus the floor and stage in VR
-and Desktop 3D) are built in code in `src/scene-assets/studio.scene-asset.ts` or
-`.js`. The VR and Desktop 3D background furniture is built the same way in
-`src/scene-assets/decor.scene-asset.ts` or `.js`, so the starter downloads no
-extra models. To remove any of them, delete their scene nodes and their entries
-in `src/assets.ts` or `src/assets.js`, then delete the files you no longer use.
-The station labels are `public/ui/label-*.uikitml`.
+Desktop: `W`/`S` throttle, `A`/`D` or `←`/`→` turn, `↑`/`↓` climb/dive,
+`Space` full speed, mouse (click-drag or pointer lock) to look. Mouse
+look alone never moves you.
 
-The rest of the look is built-in components in the scene, which you can edit in
-the editor without code. The soft light on every object is the scene root's
-`IBLGradient` (select the Level Root to edit it), and the soft shadows under
-each object are `ContactShadow` nodes. In VR and Desktop 3D, the sky is the
-scene root's `DomeGradient` (its colors, tilt and dither are also on the Level
-Root), and the floor fades into it through the `DomeFade` on the floor node. AR
-projects have no sky or floor, so passthrough stays visible, and a
-`ShadowCatcher` node grounds the stations.
+## Bludgers
 
-- Minimal scene walkthrough: https://iwsdk.dev/guides/01b-minimal-scene.html
-- XR-enabled projects — IWER emulator controls: https://iwsdk.dev/guides/02-testing-experience.html#iwer-controls
+Two black iron Bludgers stalk the pitch. Periodically one locks on — you
+hear a descending whistle and see it bank toward you — then dives for a
+few seconds. Dodge by turning (its homing turn rate is limited). A hit
+gives a sideways knockback, a brief slowdown and a wobble (the horizon
+never rolls). Never death, never game over.
+
+## Performance overlay
+
+Open the page with `?perf=1` for a small head-locked panel showing fps,
+frame ms, draw calls and triangles — use it on a real Quest 2 to check
+the frame rate. `npm run perf` enforces the budgets (≤100 draw calls,
+≤250k triangles, ≤64 MB textures) in the emulator and in CI; see
+`docs/perf.md`.
+
+## Layout
+
+- `src/index.ts` — `World.create()` + system registration
+- `src/game.ts` — the game system (flight, grab, HUD wiring, Bludgers)
+- `src/flight.ts`, `src/snitch-ai.ts`, `src/bludger-ai.ts`,
+  `src/hand-gesture.ts` — pure math modules (node-tested, no three/DOM)
+- `src/pitch.ts`, `src/broom.ts`, `src/snitch.ts`, `src/bludger.ts`,
+  `src/hands.ts`, `src/ai-players.ts`, `src/hud.ts`, `src/audio.ts` —
+  procedural visuals and synthesized audio (no external assets)
+- `src/game-component.ts` — `GameState` ECS component (speed, catches,
+  snitch/bludger state, render counters; readable via `iwsdk ecs query`)

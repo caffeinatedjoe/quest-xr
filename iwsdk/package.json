@@ -11,7 +11,9 @@
     "reference:status": "iwsdk reference status",
     "typecheck": "tsc --noEmit",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "perf": "node scripts/perf.mjs",
+    "test": "node --experimental-strip-types test/quidditch-test.mjs && node --experimental-strip-types test/bludger-test.mjs"
   },
   "dependencies": {
     "@iwsdk/core": "1.2.0",

@@ -17,6 +17,7 @@ export const START_TEXT_LINES = [
   'Push hand forward: faster. Pull back: slower.',
   'Trigger boosts. Let go to hover.',
   'Catch the snitch with your hand.',
+  'Dodge the black Bludgers — a hit only knocks you about.',
   '',
   'Desktop: press WASD or arrows to move.',
   'Controllers and hand tracking supported.',
