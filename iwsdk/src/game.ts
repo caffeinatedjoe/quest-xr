@@ -39,13 +39,7 @@ import {
   MAX_SPEED,
   SPEED_SMOOTHNESS,
   TURN_SMOOTHNESS,
-  INPUT_SMOOTHNESS,
-  pitchFromDir,
   yawRightFromDir,
-  pitchDiffDeg,
-  turnDiffDeg,
-  pointingTurnRate,
-  pushSpeed,
   smooth,
   flightVelocity,
   applySoftBounds,
@@ -55,6 +49,15 @@ import {
   wrapDeg,
 } from './flight.js';
 import type { Vec3Like } from './flight.js';
+import {
+  BROOM_CONTROL_CONFIG,
+  computePivot,
+  gripPointFromHands,
+  evaluateBroomControl,
+  broomPlacement,
+  smoothVec3Into,
+} from './broom-control.js';
+import type { BroomControlResult } from './broom-control.js';
 import { classifyHandGesture, createGestureDebouncer } from './hand-gesture.js';
 import {
   createHandMaterial,
@@ -182,12 +185,26 @@ export class QuidditchSystem extends createSystem({}) {
   private held = false;
   private grabbingHands = [false, false];
   private steeringHand = -1;
-  private neutralPitchDeg = 0;
-  private neutralRelYawDeg = 0;
-  private smYawOffsetDeg = 0;
-  private smPitchOffsetDeg = 0;
-  private smPushM = 0;
-  private broomParked = false;
+  // Pivot->grip broom control (broom-control.ts): smoothed body
+  // pivot + grip in world space, smoothed shaft direction, and the
+  // preallocated result/placement objects reused every frame.
+  private pivotSmoothV = new Vector3();
+  private gripSmoothV = new Vector3();
+  private broomDirSmooth = new Vector3(0, 0, -1);
+  private pivotReady = false;
+  private gripReady = false;
+  private heldGrip = false;
+  private headHeightM = 1.6;
+  private reachM = 0;
+  private tmpPivot: Vec3Like = { x: 0, y: 0, z: 0 };
+  private tmpGrip: Vec3Like = { x: 0, y: 0, z: 0 };
+  private placementCenter: Vec3Like = { x: 0, y: 0, z: 0 };
+  private placementDir: Vec3Like = { x: 0, y: 0, z: -1 };
+  private plainFallbackDir: Vec3Like = { x: 0, y: 0, z: -1 };
+  private controlOut: BroomControlResult = {
+    gripping: false, reachM: 0, dir: { x: 0, y: 0, z: -1 },
+    yawErrorDeg: 0, turnRateDegPerSec: 0, pitchDeg: 0, speedMps: 0,
+  };
   private hasGrabbed = false;
   private wasPresenting = false;
   private hudTimer = 0;
@@ -203,12 +220,10 @@ export class QuidditchSystem extends createSystem({}) {
   private tmpJointMat = new Matrix4();
   private dummy = new Object3D();
   private broomDirV = new Vector3(0, 0, -1);
-  private steeringGrabRigPos = new Vector3();
   private plainKnock: Vec3Like = { x: 0, y: 0, z: 0 };
   private plainPos: Vec3Like = { x: 0, y: 0, z: 0 };
   private plainVel: Vec3Like = { x: 0, y: 0, z: 0 };
   private plainFwd: Vec3Like = { x: 0, y: 0, z: -1 };
-  private plainDir: Vec3Like = { x: 0, y: 0, z: -1 };
   private plainHead: Vec3Like = { x: 0, y: 1.6, z: 0 };
   private plainCamFwd: Vec3Like = { x: 0, y: 0, z: -1 };
   private plainCamUp: Vec3Like = { x: 0, y: 1, z: 0 };
@@ -402,8 +417,12 @@ export class QuidditchSystem extends createSystem({}) {
       this.snitchVisual.resetTrail(this.snitch.pos);
     }
 
-    this.broom.position.set(0, this.rig.position.y + 0.95, this.rig.position.z - 1.0);
+    // Neutral parked pose at the estimated pivot (hip ~0.8 m above
+    // the rig floor, shaft forward); per-frame placement takes over
+    // from the first update.
+    this.broom.position.set(0, this.rig.position.y + 0.8, this.rig.position.z - 0.09);
     this.broomDirV.set(0, 0, -1);
+    this.broomDirSmooth.set(0, 0, -1);
     if (this.viewMode) {
       this.broom.position.set(this.rig.position.x, this.rig.position.y + 1.05, this.rig.position.z);
       this.broom.visible = false;
@@ -435,6 +454,10 @@ export class QuidditchSystem extends createSystem({}) {
       speed: this.speedSmooth,
       grabbed: this.held,
       steeringHand: this.steeringHand,
+      pivot: { x: this.pivotSmoothV.x, y: this.pivotSmoothV.y, z: this.pivotSmoothV.z },
+      grip: this.heldGrip ? { x: this.gripSmoothV.x, y: this.gripSmoothV.y, z: this.gripSmoothV.z } : null,
+      reachM: this.reachM,
+      headHeightM: this.headHeightM,
       catches: this.catches,
       drawCalls: this.rendererRef.info.render.calls,
       triangles: this.rendererRef.info.render.triangles,
@@ -609,43 +632,72 @@ export class QuidditchSystem extends createSystem({}) {
     return Math.hypot(p.x - qx, p.y - qy, p.z - qz);
   }
 
-  private pointingDir(i: number, handMode: boolean, out: Vector3): Vector3 {
-    if (handMode) {
-      const w = this.plainJoints[i]!['wrist']!;
-      const m = this.plainJoints[i]!['middle-finger-phalanx-proximal']!;
-      out.set(m.x - w.x, m.y - w.y, m.z - w.z);
-      if (out.lengthSq() < 1e-10) {
-        const idx = this.plainJoints[i]!['index-finger-phalanx-proximal']!;
-        out.set(idx.x - w.x, idx.y - w.y, idx.z - w.z);
-      }
+  // Refresh the smoothed body pivot from the current head pose.
+  // floorY is the rig's Y (its local ground plane travels with
+  // flight altitude), so head height is measured rig-locally and
+  // the pivot stays ~hip height below the head at any altitude.
+  private updatePivotSmooth(dt: number): void {
+    this.cameraRef.getWorldPosition(this.tmpA);
+    this.cameraRef.getWorldDirection(this.tmpB);
+    this.headHeightM = Math.max(0, this.tmpA.y - this.rig.position.y);
+    computePivot(this.tmpA, this.tmpB, this.rig.position.y, BROOM_CONTROL_CONFIG, this.tmpPivot);
+    if (!this.pivotReady) {
+      this.pivotSmoothV.set(this.tmpPivot.x, this.tmpPivot.y, this.tmpPivot.z);
+      this.pivotReady = true;
     } else {
-      // IWSDK ray space: local -Z is the pointing direction. (The
-      // source used three's grip -Z; IWSDK's grip space carries a
-      // profile offset that couples pitch into yaw here, while the
-      // ray space is the documented pointing space.)
-      this.rig.raySpaces[this.side(i)].getWorldDirection(out);
-      out.multiplyScalar(-1);
+      smoothVec3Into(
+        this.pivotSmoothV, this.tmpPivot.x, this.tmpPivot.y, this.tmpPivot.z,
+        dt, BROOM_CONTROL_CONFIG.pivotSmoothTauSec,
+      );
     }
-    if (out.lengthSq() < 1e-10) out.set(this.plainFwd.x, 0, this.plainFwd.z);
-    out.normalize();
-    return out;
   }
 
-  private captureSteering(i: number, handMode: boolean): void {
-    this.steeringHand = i;
-    this.pointingDir(i, handMode, this.tmpDir);
-    this.plainDir.x = this.tmpDir.x;
-    this.plainDir.y = this.tmpDir.y;
-    this.plainDir.z = this.tmpDir.z;
-    this.neutralPitchDeg = pitchFromDir(this.plainDir);
-    const heading = yawRightFromDir(this.plainFwd);
-    this.neutralRelYawDeg = wrapDeg(yawRightFromDir(this.plainDir) - heading);
-    this.tmpA.copy(this.sourcePos[i]!);
-    this.rig.worldToLocal(this.tmpA);
-    this.steeringGrabRigPos.copy(this.tmpA);
-    this.smYawOffsetDeg = 0;
-    this.smPitchOffsetDeg = 0;
-    this.smPushM = 0;
+  // Render the broom along the pivot->grip line. The desired
+  // placement comes from broomPlacement (exact shaft-through-grip
+  // math); the shaft direction is additionally smoothed with a
+  // short tau so grab/release transitions swing instead of snap,
+  // while the centre is re-anchored on the smoothed grip (or on
+  // the neutral point ahead of the pivot when nothing is held) so
+  // the shaft always passes through the hand/pivot.
+  private applyBroomTransform(dt: number, presenting: boolean): void {
+    if (this.viewMode) return;
+    if (!presenting) {
+      const pitchRad = (this.desktopPitchDeg * Math.PI) / 180;
+      const cosP = Math.cos(pitchRad);
+      this.plainFallbackDir.x = this.plainFwd.x * cosP;
+      this.plainFallbackDir.y = Math.sin(pitchRad);
+      this.plainFallbackDir.z = this.plainFwd.z * cosP;
+    } else {
+      this.plainFallbackDir.x = this.plainFwd.x;
+      this.plainFallbackDir.y = 0;
+      this.plainFallbackDir.z = this.plainFwd.z;
+    }
+    broomPlacement(
+      this.pivotSmoothV,
+      this.heldGrip ? this.gripSmoothV : null,
+      this.plainFallbackDir,
+      BROOM_CONTROL_CONFIG,
+      this.placementCenter,
+      this.placementDir,
+    );
+    this.tmpDir.set(this.placementDir.x, this.placementDir.y, this.placementDir.z);
+    const f = dt > 0 ? 1 - Math.exp(-dt / 0.09) : 1;
+    this.broomDirSmooth.lerp(this.tmpDir, f);
+    if (this.broomDirSmooth.lengthSq() < 1e-9) this.broomDirSmooth.set(0, 0, -1);
+    this.broomDirSmooth.normalize();
+    if (this.heldGrip) {
+      this.tmpB.copy(this.gripSmoothV);
+    } else {
+      this.tmpB.copy(this.pivotSmoothV).addScaledVector(this.broomDirSmooth, BROOM_CONTROL_CONFIG.neutralGripReachM);
+    }
+    this.tmpC.copy(this.tmpB).addScaledVector(this.broomDirSmooth, BROOM_CONTROL_CONFIG.gripLocalZ);
+    this.broom.position.copy(this.tmpC);
+    this.dummy.position.copy(this.tmpC);
+    this.dummy.up.set(0, 1, 0);
+    this.tmpB.copy(this.tmpC).addScaledVector(this.broomDirSmooth, -1);
+    this.dummy.lookAt(this.tmpB);
+    this.broom.quaternion.copy(this.dummy.quaternion);
+    this.broomDirV.copy(this.broomDirSmooth);
   }
 
   private saveBest(): void {
@@ -673,27 +725,6 @@ export class QuidditchSystem extends createSystem({}) {
     this.snitchVisual.group.visible = false;
     this.snitchVisual.trail.visible = false;
     this.respawnIn = 4;
-  }
-
-  private placeBroomAtAnchor(dt: number, presenting: boolean): void {
-    this.cameraRef.getWorldPosition(this.tmpA);
-    this.tmpA.x += this.plainFwd.x * 1.0;
-    this.tmpA.z += this.plainFwd.z * 1.0;
-    this.tmpA.y -= 0.65;
-    const f = 1 - Math.exp(-6 * dt);
-    this.broom.position.lerp(this.tmpA, f);
-    let pitchRad = 0;
-    if (!presenting && !this.viewMode) pitchRad = (this.desktopPitchDeg * Math.PI) / 180;
-    this.tmpDir.set(
-      this.plainFwd.x * Math.cos(pitchRad),
-      Math.sin(pitchRad),
-      this.plainFwd.z * Math.cos(pitchRad)
-    );
-    this.dummy.position.copy(this.broom.position);
-    this.dummy.up.set(0, 1, 0);
-    this.tmpB.copy(this.broom.position).addScaledVector(this.tmpDir, -1);
-    this.dummy.lookAt(this.tmpB);
-    this.broom.quaternion.slerp(this.dummy.quaternion, f);
   }
 
   private updateArrow(): void {
@@ -737,14 +768,19 @@ export class QuidditchSystem extends createSystem({}) {
       this.held = false;
       this.steeringHand = -1;
       this.grabbingHands = [false, false];
-      this.smYawOffsetDeg = 0;
-      this.smPitchOffsetDeg = 0;
-      this.smPushM = 0;
+      this.pivotReady = false;
+      this.gripReady = false;
+      this.heldGrip = false;
+      this.reachM = 0;
+      this.broomDirSmooth.set(0, 0, -1);
     } else if (!presenting && this.wasPresenting) {
       this.audio.stopBuzz();
       this.held = false;
       this.steeringHand = -1;
       this.grabbingHands = [false, false];
+      this.heldGrip = false;
+      this.gripReady = false;
+      this.reachM = 0;
       for (const d of this.debouncers) d.reset();
       this.stableGesture = ['unknown', 'unknown'];
     }
@@ -794,78 +830,66 @@ export class QuidditchSystem extends createSystem({}) {
       for (let i = 0; i < 2; i++) {
         latchedGrab[i] = nextGrabLatched(this.grabbingHands[i]!, intentGrab[i]!, nearHandle[i]!);
       }
+      const anyGrab = latchedGrab[0]! || latchedGrab[1]!;
+      if (anyGrab && !this.held) {
+        this.hasGrabbed = true;
+        this.startPanel.visible = false;
+      }
+      this.grabbingHands[0] = latchedGrab[0]!;
+      this.grabbingHands[1] = latchedGrab[1]!;
+      this.held = anyGrab;
+      // Leading-hand telemetry (grip point itself is the midpoint
+      // when both hands hold — see gripPointFromHands).
+      this.steeringHand = !anyGrab ? -1 : this.grabbingHands[0] ? 0 : 1;
 
-      if (!this.held) {
-        let first = -1;
-        for (let i = 0; i < 2; i++) {
-          if (latchedGrab[i] && !this.grabbingHands[i]) {
-            this.grabbingHands[i] = true;
-            if (first < 0) first = i;
-          }
-        }
-        if (this.grabbingHands[0] || this.grabbingHands[1]) {
-          this.held = true;
-          this.hasGrabbed = true;
-          this.broomParked = false;
-          this.startPanel.visible = false;
-          const si = first < 0 ? (this.grabbingHands[0] ? 0 : 1) : first;
-          this.captureSteering(si, handModeNow[si]!);
-        }
-      } else {
-        let steeringReleased = false;
-        for (let i = 0; i < 2; i++) {
-          const wasGrabbing = this.grabbingHands[i]!;
-          this.grabbingHands[i] = latchedGrab[i]!;
-          if (wasGrabbing && !latchedGrab[i] && i === this.steeringHand) {
-            steeringReleased = true;
-          }
-        }
-        if (!this.grabbingHands[0] && !this.grabbingHands[1]) {
-          this.held = false;
-          this.steeringHand = -1;
-          this.broomParked = true;
-        } else if (steeringReleased) {
-          const si = this.grabbingHands[0] ? 0 : 1;
-          this.captureSteering(si, handModeNow[si]!);
+      // Pivot->grip control: smoothed body pivot under the head,
+      // smoothed grip point (single hand or both-hands midpoint),
+      // then pure steering/speed math. Releasing every grip makes
+      // evaluateBroomControl coast (all targets 0 -> hover).
+      this.updatePivotSmooth(dt);
+      const gripPlain = gripPointFromHands(
+        this.sourcePos[0]!, this.sourcePos[1]!,
+        this.grabbingHands[0]!, this.grabbingHands[1]!,
+        this.tmpGrip,
+      );
+      this.heldGrip = this.held && gripPlain != null;
+      if (gripPlain && this.heldGrip) {
+        if (!this.gripReady) {
+          this.gripSmoothV.set(gripPlain.x, gripPlain.y, gripPlain.z);
+          this.gripReady = true;
+        } else {
+          smoothVec3Into(
+            this.gripSmoothV, gripPlain.x, gripPlain.y, gripPlain.z,
+            dt, BROOM_CONTROL_CONFIG.gripSmoothTauSec,
+          );
         }
       }
-
-      if (this.held && this.steeringHand >= 0) {
-        const si = this.steeringHand;
-        const handMode = handModeNow[si]!;
-        this.pointingDir(si, handMode, this.tmpDir);
-        this.tmpA.copy(this.sourcePos[si]!).addScaledVector(this.tmpDir, 0.3);
-        const f = 1 - Math.exp(-20 * dt);
-        this.broom.position.lerp(this.tmpA, f);
-        this.dummy.position.copy(this.broom.position);
-        this.dummy.up.set(0, 1, 0);
-        this.tmpB.copy(this.broom.position).addScaledVector(this.tmpDir, -1);
-        this.dummy.lookAt(this.tmpB);
-        this.broom.quaternion.slerp(this.dummy.quaternion, f);
-
-        this.plainDir.x = this.tmpDir.x;
-        this.plainDir.y = this.tmpDir.y;
-        this.plainDir.z = this.tmpDir.z;
-        const rawPitch = pitchDiffDeg(pitchFromDir(this.plainDir), this.neutralPitchDeg);
-        const rawYaw = turnDiffDeg(
-          yawRightFromDir(this.plainDir),
-          yawRightFromDir(this.plainFwd),
-          this.neutralRelYawDeg
-        );
-        this.smPitchOffsetDeg = smooth(this.smPitchOffsetDeg, rawPitch, dt, INPUT_SMOOTHNESS);
-        const yawDelta = wrapDeg(rawYaw - this.smYawOffsetDeg);
-        this.smYawOffsetDeg += yawDelta * (1 - Math.exp(-INPUT_SMOOTHNESS * Math.max(0, dt)));
-        this.tmpA.copy(this.sourcePos[si]!);
-        this.rig.worldToLocal(this.tmpA);
-        const rawPush = this.steeringGrabRigPos.z - this.tmpA.z;
-        this.smPushM = smooth(this.smPushM, rawPush, dt, INPUT_SMOOTHNESS);
-
-        pitchInput = this.smPitchOffsetDeg;
-        targetTurn = pointingTurnRate(this.smYawOffsetDeg);
-        const trig = handMode ? 0 : this.triggerValue(si);
-        targetSpeed = pushSpeed(this.smPushM, trig);
+      if (!this.heldGrip) this.gripReady = false;
+      let trig = 0;
+      for (let i = 0; i < 2; i++) {
+        if (this.grabbingHands[i] && !handModeNow[i]) {
+          trig = Math.max(trig, this.triggerValue(i));
+        }
       }
+      const ctl = evaluateBroomControl(
+        {
+          pivot: this.pivotSmoothV,
+          grip: this.heldGrip ? this.gripSmoothV : null,
+          headingDeg: yawRightFromDir(this.plainFwd),
+          headHeightM: this.headHeightM,
+          triggerValue: trig,
+          gripping: this.heldGrip,
+        },
+        BROOM_CONTROL_CONFIG,
+        this.controlOut,
+      );
+      this.reachM = ctl.reachM;
+      pitchInput = ctl.pitchDeg;
+      targetTurn = ctl.turnRateDegPerSec;
+      targetSpeed = ctl.speedMps;
     } else if (this.desktopStarted) {
+      this.heldGrip = false;
+      this.updatePivotSmooth(dt);
       this.desktopThrottle = stepDesktopThrottle(
         this.desktopThrottle,
         this.keys.has('KeyW'),
@@ -878,6 +902,11 @@ export class QuidditchSystem extends createSystem({}) {
       if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) targetTurn += 45;
       if (this.keys.has('ArrowUp')) pitchInput = 30;
       if (this.keys.has('ArrowDown')) pitchInput = -30;
+    } else if (!this.viewMode) {
+      // Flat-page idle (no XR, no desktop input yet): still track
+      // the pivot so the parked broom rests at the body, not origin.
+      this.heldGrip = false;
+      this.updatePivotSmooth(dt);
     }
 
     // Bludger hit: brief slowdown (never a stop, never death).
@@ -903,14 +932,9 @@ export class QuidditchSystem extends createSystem({}) {
       this.knockVel.multiplyScalar(knockDecay);
     }
 
-    if (!this.held && !presenting) {
-      this.placeBroomAtAnchor(dt, presenting);
-    } else if (!this.held && presenting) {
-      this.cameraRef.getWorldPosition(this.tmpA);
-      const distToPlayer = this.broom.position.distanceTo(this.tmpA);
-      if (!this.broomParked || distToPlayer > 3.5) this.placeBroomAtAnchor(dt, presenting);
-    }
-    this.broomDirV.set(0, 0, -1).applyQuaternion(this.broom.quaternion);
+    // Broom mesh rides the pivot->grip line every frame (neutral
+    // forward pose at the pivot when nothing is held, incl. desktop).
+    this.applyBroomTransform(dt, presenting);
 
     this.cameraRef.getWorldPosition(this.tmpA);
     this.plainHead.x = this.tmpA.x;

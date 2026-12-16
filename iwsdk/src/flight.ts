@@ -1,6 +1,11 @@
 // flight.js — pure broom flight math. NO three.js import: plain {x,y,z}
 // objects and numbers only, so Node can unit-test this module.
 //
+// NOTE: XR broom steering/speed now lives in broom-control.ts
+// (pivot->grip model, see docs/controls.md). This module keeps the
+// shared velocity/bounds/desktop-throttle math and the legacy
+// point-to-steer helpers that the test harness still asserts.
+//
 // STEERING SCHEME (point-to-steer, one steering hand):
 // At grab, the steering hand's pointing direction becomes the neutral:
 // its pitch and its yaw relative to the rig/body heading are recorded.

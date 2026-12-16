@@ -101,8 +101,10 @@ export function buildBroom(): Group {
     0, 0, 0, Math.PI / 2, 0, 0, 1, 1, 1,
   ), WOOD));
 
-  // Grip wraps: two darker bands where the hands hold, near the rear half.
-  for (const z of [0.18, 0.42]) {
+  // Grip wraps: two darker bands where the hands hold, centred on
+  // the broom-control grip point (local Z -0.20, see broom-control.ts
+  // gripLocalZ) so the pivot->grip line puts hands on the wraps.
+  for (const z of [-0.32, -0.08]) {
     parts.push(colored(xform(
       new THREE.CylinderGeometry(0.04, 0.04, 0.1, 12),
       0, 0, z, Math.PI / 2, 0, 0, 1, 1, 1,
