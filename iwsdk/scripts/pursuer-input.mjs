@@ -133,13 +133,28 @@ export async function run({ page }) {
     }
     const rng = mulberry(sd * 7919 + 13);
     const s = window.__game.snitch;
-    const ang = rng() * Math.PI * 2;
-    const rad = 0.3 + rng() * 0.45;
-    s.pos.x = Math.cos(ang) * rad * 52;
-    s.pos.z = Math.sin(ang) * rad * 19;
-    s.pos.y = 5 + rng() * 11;
+    // Mirror respawnSnitch (src/snitch-ai.ts): radius 0.35-0.85, at
+    // least 17 m from the start (0,1.6,0.5), first hover after 16-24 s,
+    // per-spawn wander phases. Steering stays real input.
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const ang = rng() * Math.PI * 2;
+      const rad = 0.35 + rng() * 0.5;
+      s.pos.x = Math.cos(ang) * rad * 52;
+      s.pos.z = Math.sin(ang) * rad * 19;
+      s.pos.y = 4 + rng() * 12;
+      if (Math.hypot(s.pos.x, s.pos.y - 1.6, s.pos.z - 0.5) >= 17) break;
+      if (attempt === 7) {
+        s.pos.x *= 1.4; s.pos.z *= 1.4;
+        const e = (s.pos.x * s.pos.x) / (52 * 52) + (s.pos.z * s.pos.z) / (19 * 19);
+        if (e > 1) { const c = 1 / Math.sqrt(e); s.pos.x *= c; s.pos.z *= c; }
+      }
+    }
     s.vel.x = 0; s.vel.y = 0; s.vel.z = 0;
     s.mode = 'wander';
+    s.nextHoverIn = 16 + rng() * 8;
+    s.seedA = rng() * Math.PI * 2;
+    s.seedB = rng() * Math.PI * 2;
+    s.dodgeTimer = 0; s.dodgeCooldown = 0;
   }, seed);
 
   const isHand = mode === 'hand';

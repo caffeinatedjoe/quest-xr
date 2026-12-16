@@ -17,11 +17,27 @@ export const HOVER_EVERY_MIN = 9; // seconds between hover chances (wander)
 export const HOVER_EVERY_RANGE = 7;
 export const HOVER_DURATION_MIN = 1;
 export const HOVER_DURATION_RANGE = 1;
+// First hover only well after spawn: early hovers (9-16 s) coincided
+// with the first chase and were free catches (hover also ignored an
+// approaching player). Later hovers keep HOVER_EVERY_* spacing.
+export const FIRST_HOVER_MIN = 16;
+export const FIRST_HOVER_RANGE = 8;
+// Close-range dodge: inside DODGE_RADIUS the snitch sidesteps
+// perpendicular to the chase at MAX_SPEED for DODGE_DURATION, then is
+// vulnerable again for DODGE_COOLDOWN_* seconds. Turns a first-pass
+// tip catch into a near miss without making the snitch uncatchable.
+export const DODGE_RADIUS = 3.4;
+export const DODGE_DURATION = 0.30;
+export const DODGE_COOLDOWN_MIN = 8;
+export const DODGE_COOLDOWN_RANGE = 3;
+// Minimum spawn distance from the player start (0, 1.6, 0.5).
+export const MIN_SPAWN_DIST = 17;
 
 export interface Vec3Like { x: number; y: number; z: number }
 export interface SnitchState {
   pos: Vec3Like; vel: Vec3Like; mode: string; time: number; modeTimer: number;
   nextHoverIn: number; jinkTimer: number; jink: Vec3Like;
+  dodgeTimer: number; dodgeCooldown: number; dodge: Vec3Like;
   seedA: number; seedB: number; target: Vec3Like; desired: Vec3Like;
 }
 export const MODE_WANDER = 'wander';
@@ -55,9 +71,12 @@ export function createSnitchAI(pos?: Vec3Like): SnitchState {
     mode: MODE_WANDER,
     time: 0,
     modeTimer: 0, // seconds left in the current hover / until next hover
-    nextHoverIn: 6, // first hover chance a while after spawn
+    nextHoverIn: FIRST_HOVER_MIN, // no early free hover after spawn
     jinkTimer: 0,
     jink: { x: 0, y: 0, z: 0 },
+    dodgeTimer: 0,
+    dodgeCooldown: 0,
+    dodge: { x: 0, y: 0, z: 0 },
     seedA: 1.37,
     seedB: 4.71,
     // Scratch target, reused every step (no per-frame allocation).
@@ -79,10 +98,28 @@ export function wanderTarget(state: SnitchState, t: number, out: Vec3Like): Vec3
 }
 
 function pickJink(state: SnitchState, rng: () => number): void {
-  state.jink.x = (rng() * 2 - 1) * 0.55;
-  state.jink.y = (rng() * 2 - 1) * 0.3;
-  state.jink.z = (rng() * 2 - 1) * 0.55;
-  state.jinkTimer = 0.5 + rng() * 0.5;
+  state.jink.x = (rng() * 2 - 1) * 0.62;
+  state.jink.y = (rng() * 2 - 1) * 0.35;
+  state.jink.z = (rng() * 2 - 1) * 0.62;
+  state.jinkTimer = 0.4 + rng() * 0.4;
+}
+
+// Pick a sidestep perpendicular to the player->snitch axis (horizontal),
+// with a random vertical bias. Stored unit-ish; steer() caps the speed.
+function pickDodge(state: SnitchState, dx: number, dz: number, rng: () => number): void {
+  const hl = Math.hypot(dx, dz);
+  const ux = hl > 1e-6 ? dx / hl : 1;
+  const uz = hl > 1e-6 ? dz / hl : 0;
+  const sign = rng() < 0.5 ? -1 : 1;
+  state.dodge.x = -uz * sign;
+  state.dodge.z = ux * sign;
+  state.dodge.y = (rng() * 2 - 1) * 0.35;
+  const dl = Math.hypot(state.dodge.x, state.dodge.y, state.dodge.z) || 1;
+  state.dodge.x /= dl;
+  state.dodge.y /= dl;
+  state.dodge.z /= dl;
+  state.dodgeTimer = DODGE_DURATION;
+  state.dodgeCooldown = DODGE_COOLDOWN_MIN + rng() * DODGE_COOLDOWN_RANGE;
 }
 
 // Steer velocity toward `desired` speed vector with an exponential
@@ -143,6 +180,14 @@ export function stepSnitch(state: SnitchState, playerPos: Vec3Like, dt: number, 
   const dz = state.pos.z - playerPos.z;
   const distToPlayer = Math.hypot(dx, dy, dz);
 
+  if (state.mode === MODE_HOVER && distToPlayer < FLEE_RADIUS) {
+    // Approaching player cancels the hover: falling through to the
+    // flee branch below (previously hover took precedence and the
+    // snitch sat still while the player closed in — a free catch).
+    state.mode = MODE_WANDER;
+    pickJink(state, rng);
+  }
+
   if (state.mode === MODE_HOVER) {
     state.modeTimer -= step;
     // Drift almost still, gently bobbing via the wander target pull.
@@ -180,10 +225,24 @@ export function stepSnitch(state: SnitchState, playerPos: Vec3Like, dt: number, 
     fx *= burst;
     fy *= burst;
     fz *= burst;
+    // Close-range dodge burst: sidestep perpendicular to the chase at
+    // top speed, then a cooldown window where no dodge fires, so the
+    // next pass can still connect. This turns most first passes into
+    // near misses instead of tip catches.
+    state.dodgeTimer -= step;
+    state.dodgeCooldown -= step;
+    if (distToPlayer < DODGE_RADIUS && state.dodgeCooldown <= 0 && state.dodgeTimer <= 0) {
+      pickDodge(state, dx, dz, rng);
+    }
+    if (state.dodgeTimer > 0) {
+      fx = state.dodge.x * MAX_SPEED + fx * 0.25;
+      fy = state.dodge.y * MAX_SPEED + fy * 0.25;
+      fz = state.dodge.z * MAX_SPEED + fz * 0.25;
+    }
     state.desired.x = fx;
     state.desired.y = fy;
     state.desired.z = fz;
-    steer(state, state.desired, MAX_SPEED, 6, step);
+    steer(state, state.desired, MAX_SPEED, state.dodgeTimer > 0 ? 9 : 6, step);
   } else {
     state.mode = MODE_WANDER;
     state.nextHoverIn -= step;
@@ -218,18 +277,46 @@ export function stepSnitch(state: SnitchState, playerPos: Vec3Like, dt: number, 
 // Reset the snitch to a fresh spawn near a random spot inside the pitch.
 // `rng` picks the spot; velocity is zeroed and mode returns to wander.
 export function respawnSnitch(state: SnitchState, rng: () => number): SnitchState {
-  const angle = rng() * Math.PI * 2;
-  const radius = 0.25 + rng() * 0.5;
-  state.pos.x = Math.cos(angle) * radius * BOUNDS.x;
-  state.pos.z = Math.sin(angle) * radius * BOUNDS.z;
-  state.pos.y = 4 + rng() * 12;
+  // Far, varied spawn: radius 0.35-0.85 of the ellipse, resampled until
+  // at least MIN_SPAWN_DIST from the player start (0, 1.6, 0.5), so no
+  // spawn is a short hop from the start pose.
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const angle = rng() * Math.PI * 2;
+    const radius = 0.35 + rng() * 0.5;
+    state.pos.x = Math.cos(angle) * radius * BOUNDS.x;
+    state.pos.z = Math.sin(angle) * radius * BOUNDS.z;
+    state.pos.y = 4 + rng() * 12;
+    const ddx = state.pos.x;
+    const ddy = state.pos.y - 1.6;
+    const ddz = state.pos.z - 0.5;
+    if (Math.hypot(ddx, ddy, ddz) >= MIN_SPAWN_DIST) break;
+    if (attempt === 7) {
+      // Fallback: push straight out along the ellipse direction.
+      const s = 1.4;
+      state.pos.x *= s;
+      state.pos.z *= s;
+      const e = (state.pos.x * state.pos.x) / (BOUNDS.x * BOUNDS.x) +
+        (state.pos.z * state.pos.z) / (BOUNDS.z * BOUNDS.z);
+      if (e > 1) {
+        const c = 1 / Math.sqrt(e);
+        state.pos.x *= c;
+        state.pos.z *= c;
+      }
+    }
+  }
   state.vel.x = 0;
   state.vel.y = 0;
   state.vel.z = 0;
   state.mode = MODE_WANDER;
   state.modeTimer = 0;
-  state.nextHoverIn = HOVER_EVERY_MIN + rng() * HOVER_EVERY_RANGE;
+  state.nextHoverIn = FIRST_HOVER_MIN + rng() * FIRST_HOVER_RANGE;
   state.jinkTimer = 0;
+  state.dodgeTimer = 0;
+  state.dodgeCooldown = 0;
+  // Per-spawn wander phases (were fixed constants, so every run drove
+  // the same opening wander path toward the start corridor).
+  state.seedA = rng() * Math.PI * 2;
+  state.seedB = rng() * Math.PI * 2;
   return state;
 }
 

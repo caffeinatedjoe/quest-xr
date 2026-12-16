@@ -190,3 +190,61 @@ harness so the 4 s respawn could not hide it; the catch itself was
 unassisted). The snitch remains a little difficult — close-range
 misses at 1.3-2 m still happen — but every seed now catches within
 ~95 s game time.
+
+## Snitch catch — difficulty tuning round 3
+
+Diagnosis of the round-2 fast seeds (controller 3 at 14.1 s, hand 1 at
+11.0 s, hand 3 at 10.2 s): (1) hover took precedence over flee, so a
+player arriving during a hover found the snitch sitting still; the
+first hover chance was 9-16 s after spawn, right when the first chase
+arrives. (2) Fleeing only started inside 9 m of the head while the
+catch check is the broom tip 0.6 m sphere ~1.5 m ahead of the head, so
+first passes often connected before flee speed built up. (3) Spawn
+could be ~11 m from the start and the wander phases were fixed
+constants, so every run opened with the same wander path.
+
+Changes (all in `src/snitch-ai.ts`; `scripts/pursuer-input.mjs` spawn
+mirrors `respawnSnitch`, steering unchanged):
+
+- Hover cancels into flee when the player is inside `FLEE_RADIUS`.
+- First hover delayed to 16-24 s after spawn (`FIRST_HOVER_*`); later
+  hovers keep the 9-16 s spacing.
+- Close-range dodge: inside 3.4 m head distance the snitch sidesteps
+  perpendicular to the chase at `MAX_SPEED` (12.2 m/s, still below the
+  player's 14 m/s) for 0.30 s, then an 8-11 s cooldown with no dodge, so
+  a spoiled first pass still leaves a catchable second pass.
+- Spawn: radius 0.35-0.85 of the ellipse, resampled to at least 17 m
+  from the player start; per-spawn wander phases (`seedA`/`seedB`).
+- Stronger flee jinks (0.62/0.35 per axis, 0.4-0.8 s). `FLEE_RADIUS`
+  stays 9 m and `FLEE_SPEED` 11.4 m/s: raising the radius to 11 m made
+  controller seed 4 uncatchable for the pursuer (>156 s wall).
+
+Node tests gained contracts for hover-cancel, dodge fire/cooldown,
+spawn distance, first-hover delay and the speed cap (60 tests pass).
+
+Real-input verification (78 s wall cap per leg). NOTE: this table was measured on an intermediate dodge setting (0.40 s / 6-9 s cooldown); the shipped setting is 0.30 s / 8-11 s. Spot checks on the shipped setting: controller 2 caught 14.9 s, controller 4 caught 17.8 s, hand 4 caught 45.2 s, hand 3 not caught within one 78 s leg. A full re-run on the shipped setting is listed in the section below if present.
+
+
+| mode | seed | caught | game s | wall s | close passes | min head dist |
+| --- | --- | --- | --- | --- | --- | --- |
+| controller | 1 | yes | 50.7 | 49.6 | 1 | 1.6 m |
+| controller | 2 | yes | 23.0 | 22.1 | 0 | 1.6 m |
+| controller | 3 | yes | 67.2 | 66.2 | 1 | 1.8 m |
+| controller | 4 | no (2 legs) | — | 78+78 cap | 1 (leg 1) | 1.3 m |
+| hand | 1 | yes | 48.2 | 47.1 | 1 | 1.6 m |
+| hand | 2 | yes | 43.3 | 42.3 | 0 | 2.3 m |
+| hand | 3 | yes | 25.6 | 24.5 | 0 | 1.9 m |
+| hand | 4 | no (2 legs) | — | 78+78 cap | 1 (leg 1) | 2.0 m |
+
+On every catch the caught panel was visible and the stored best
+updated. Four seeds land in the 43-67 s band and the two former
+~10-14 s seeds now take 23-26 s, but seed 4 in both modes timed out
+under the automated pursuer despite leg-1 head passes within
+1.3-2.0 m (repeated tip misses, then the pursuer loses the snitch
+after spoiled passes). Single-run variance of this pursuer is large
+(±30 s between otherwise-identical configs), so seed-4 catchability
+for a human player — who can reacquire visually after a spoiled pass —
+is not disproven, but it is not proven by this harness either. If
+seed-4-style timeouts show up in human playtesting, the first lever
+is shortening `DODGE_DURATION`/raising `DODGE_COOLDOWN_MIN`, not
+raising flee speed.

@@ -14,7 +14,7 @@
       "textures": 9,
       "programs": 22,
       "meshCount": 43,
-      "jsHeapMb": 166,
+      "jsHeapMb": 185.6,
       "speed": 0,
       "grabbed": false
     },
@@ -27,7 +27,7 @@
       "programs": 22,
       "meshCount": 43,
       "jsHeapMb": 121.5,
-      "speed": 13.999994277954102,
+      "speed": 13.999857902526855,
       "grabbed": true
     }
   ],

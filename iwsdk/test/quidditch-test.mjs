@@ -160,4 +160,54 @@ function pursue(seed, pSpeed) {
   console.log("  pursuer 14 m/s: caught " + c.length + "/20; median " + r2(c[Math.floor(c.length / 2)]) + " s; max " + r2(c[c.length - 1]) + " s");
   check("snitch catchable by 14 m/s pursuer within 180 s, all seeds", c.length === 20 && c[c.length - 1] < 180);
 }
+// --- Difficulty tuning contracts (round 3) ---
+{
+  // Hover must break into flee when the player comes inside FLEE_RADIUS
+  // (previously hover took precedence and sat still = free catch).
+  const rng = S.createRng(7);
+  const s = S.createSnitchAI({ x: 0, y: 8, z: 0 });
+  s.mode = S.MODE_HOVER; s.modeTimer = 5;
+  const near = { x: 3, y: 8, z: 0 };
+  S.stepSnitch(s, near, dt, rng);
+  check("hover cancels to flee on approach", s.mode === S.MODE_FLEE, s.mode);
+  // ...but stays hovering while the player is far away.
+  const rng2 = S.createRng(7);
+  const s2 = S.createSnitchAI({ x: 0, y: 8, z: 0 });
+  s2.mode = S.MODE_HOVER; s2.modeTimer = 5;
+  S.stepSnitch(s2, { x: 40, y: 8, z: 0 }, dt, rng2);
+  check("hover persists when player far", s2.mode === S.MODE_HOVER, s2.mode);
+}
+{
+  // Close-range dodge fires inside DODGE_RADIUS, then cools down.
+  const rng = S.createRng(11);
+  const s = S.createSnitchAI({ x: 0, y: 8, z: 0 });
+  const p = { x: 2.5, y: 8, z: 0 };
+  S.stepSnitch(s, p, dt, rng);
+  check("dodge fires at close range", s.mode === S.MODE_FLEE && s.dodgeCooldown > 0, "cd=" + r2(s.dodgeCooldown));
+  const cd = s.dodgeCooldown;
+  S.stepSnitch(s, p, dt, rng);
+  check("dodge on cooldown does not re-fire immediately", s.dodgeCooldown <= cd + 1e-9 && s.dodgeTimer <= S.DODGE_DURATION + 1e-9, "cd=" + r2(s.dodgeCooldown));
+}
+{
+  // Spawn: >= MIN_SPAWN_DIST from start, first hover delayed, speed cap.
+  let okDist = true, okHover = true, okSpeed = true;
+  for (let seed = 1; seed <= 40; seed++) {
+    const rng = S.createRng(seed * 31 + 5);
+    const s = S.createSnitchAI({ x: 0, y: 8, z: 0 });
+    S.respawnSnitch(s, rng);
+    const d = Math.hypot(s.pos.x, s.pos.y - 1.6, s.pos.z - 0.5);
+    if (d < S.MIN_SPAWN_DIST - 1e-9) okDist = false;
+    if (s.nextHoverIn < S.FIRST_HOVER_MIN - 1e-9) okHover = false;
+    const p = { x: s.pos.x + 2, y: s.pos.y, z: s.pos.z };
+    for (let i = 0; i < 72 * 20; i++) {
+      S.stepSnitch(s, p, dt, rng);
+      const sp = Math.hypot(s.vel.x, s.vel.y, s.vel.z);
+      if (sp > S.MAX_SPEED + 1e-6 || sp > 14) okSpeed = false;
+      p.x = s.pos.x + 2; p.y = s.pos.y; p.z = s.pos.z;
+    }
+  }
+  check("respawn >= MIN_SPAWN_DIST from start (40 seeds)", okDist);
+  check("respawn first hover >= FIRST_HOVER_MIN (40 seeds)", okHover);
+  check("snitch speed never exceeds MAX_SPEED (< player 14 m/s)", okSpeed && S.MAX_SPEED < 14, "MAX_SPEED=" + S.MAX_SPEED);
+}
 console.log("passed " + pass + ", failed " + fail);
