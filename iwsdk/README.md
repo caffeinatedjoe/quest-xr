@@ -21,12 +21,13 @@ npm run build
 XR (Quest controllers):
 
 - **Grab the broom:** squeeze grip when a hand is near the handle. With
-  tracked hands, make a fist near the handle. Nothing moves until you
-  grab — you start stationary.
-- **Steer:** point the steering hand left/right of where it was at grab
-  to turn; tilt it up to climb, down to dive.
-- **Speed:** push the steering hand forward to speed up, pull back to
-  slow to a hover. Trigger adds a boost. Let go to hover.
+  tracked hands, make a fist near the handle. The pose at the moment
+  you grab is hover — a still hand does not fly.
+- **Steer:** move the gripping hand left/right of that grab pose to
+  turn; raise or lower it to climb or dive.
+- **Speed:** push the hand farther from your body than the grab
+  distance to speed up, pull back to slow to a hover. Trigger adds a
+  boost. Let go to coast.
 - **Catch:** touch the Snitch with a hand/grip or the broom tip.
 
 Desktop: `W`/`S` throttle, `A`/`D` or `←`/`→` turn, `↑`/`↓` climb/dive,
@@ -53,8 +54,9 @@ the frame rate. `npm run perf` enforces the budgets (≤100 draw calls,
 
 - `src/index.ts` — `World.create()` + system registration
 - `src/game.ts` — the game system (flight, grab, HUD wiring, Bludgers)
-- `src/flight.ts`, `src/snitch-ai.ts`, `src/bludger-ai.ts`,
-  `src/hand-gesture.ts` — pure math modules (node-tested, no three/DOM)
+- `src/flight.ts`, `src/broom-control.ts`, `src/snitch-ai.ts`,
+  `src/bludger-ai.ts`, `src/hand-gesture.ts` — pure math modules
+  (node-tested, no three/DOM)
 - `src/pitch.ts`, `src/broom.ts`, `src/snitch.ts`, `src/bludger.ts`,
   `src/hands.ts`, `src/ai-players.ts`, `src/hud.ts`, `src/audio.ts` —
   procedural visuals and synthesized audio (no external assets)

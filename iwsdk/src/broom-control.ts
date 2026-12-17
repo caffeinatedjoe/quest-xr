@@ -1,26 +1,30 @@
-// broom-control.ts — pure pivot->grip broom control math. NO three.js
+// broom-control.ts — pure grab-relative broom control math. NO three.js
 // import: plain {x,y,z} objects and numbers only, so Node can
 // unit-test this module (test/broom-control-test.mjs).
 //
 // MODEL (see docs/controls.md):
-// - Body pivot: estimated hip/crotch point pinned under the head.
-//   WebXR exposes no body kinematics, so the pivot sits directly
-//   below the head at pivotHeightRatio of the head height above the
-//   reference floor (the rig-local ground plane, which travels with
-//   flight altitude), shifted pivotBackOffsetM backward along the
-//   head's horizontal yaw. The caller low-passes the pivot.
-// - Grip point: the gripping hand/controller, or the midpoint of
-//   both hands when both grip. The broom shaft runs pivot -> grip
-//   and extends forward past the grip; bristles trail behind.
-// - Steering/speed come from the pivot->grip vector: heading of
-//   that vector turns the rig proportionally, its elevation climbs
-//   or dives, and its length (reach) is the throttle.
+// - Body pivot: estimated hip point pinned under the head, shifted
+//   slightly back along BODY yaw (not instantaneous head yaw).
+// - Grab (fist / squeeze) is a clutch. At the rising edge, the
+//   pivot→hand vector is recorded as the NEUTRAL pose. A still hand
+//   therefore produces zero speed, turn and pitch.
+// - Extra reach beyond the grab distance is the throttle (virtual
+//   joystick along the broom). Pulling back to/inside the grab
+//   distance coasts to a hover. Left/right of the neutral direction
+//   is yaw rate; raising/lowering relative to neutral is pitch.
+// - Offsets are measured in a body yaw that does not snap to the
+//   head: smoothed toward head yaw while idle, frozen at grab, then
+//   advanced by flight yaw so steering does not feed back and a
+//   look-around does not steer.
+// - The broom mesh is still drawn along pivot→grip (visual only).
 //
 // SIGN CONVENTIONS (same as flight.ts):
 // - Yaw degrees are yawRightFromDir: atan2(dir.x, -dir.z), forward
 //   (-Z) 0, right (+X) +90. Positive turn rate = turn right.
 // - Pitch/elevation degrees positive = pointing up = climb.
 // - Speed is metres per second, 0..maxSpeedMps; no camera roll.
+// - Body-local offset: +X right, +Y up, +Z forward (ahead of the
+//   torso). World -Z at body yaw 0 maps to body +Z.
 
 export interface Vec3Like { x: number; y: number; z: number }
 
@@ -28,34 +32,37 @@ export interface BroomControlConfig {
   // Pivot height above the reference floor as a fraction of the
   // current head height above that floor (0.50 standing ~ hip).
   pivotHeightRatio: number;
-  // Backward shift of the pivot along head yaw (metres), so it sits
+  // Backward shift of the pivot along body yaw (metres), so it sits
   // under the torso rather than under the face.
   pivotBackOffsetM: number;
   // Low-pass time constants (seconds) for pivot and grip smoothing.
   pivotSmoothTauSec: number;
   gripSmoothTauSec: number;
+  // While idle, body yaw eases toward head yaw with this tau so a
+  // glance does not yank the parked broom, but a real torso turn
+  // eventually follows.
+  bodyYawSmoothTauSec: number;
   // Broom-local Z of the grip point. Broom local axes: tip at -Z,
   // bristles at +Z (see broom.ts). The grip sits forward of centre
-  // so the bristle binding stays behind the pivot at full reach:
-  // invariant maxReach + gripLocalZ < 0.77 (binding local Z).
+  // so the bristle binding stays behind the pivot at typical reach.
   gripLocalZ: number;
   // Synthetic grip distance ahead of the pivot when nothing is held
   // (neutral parked pose along the fallback/forward direction).
   neutralGripReachM: number;
-  // Reach (metres, pivot->grip) at/below which speed, turn and
-  // pitch are all zero (hover with the hand pulled in).
-  minReachM: number;
-  // Full-speed reach as a fraction of head height, clamped to
-  // [maxReachMinM, maxReachMaxM].
-  maxReachHeadFraction: number;
-  maxReachMinM: number;
-  maxReachMaxM: number;
-  // Yaw deadzone/saturation (degrees) for the turn-rate mapping.
+  // Extra metres of reach beyond the grab reach that still count as
+  // hover (radial deadzone of the virtual joystick).
+  reachDeadzoneM: number;
+  // Extra metres of reach at which speed saturates at maxSpeedMps.
+  // grabReach + reachFullExtraM = full speed. Matches the old
+  // SPEED_FULL_PUSH_M so snitch difficulty holds.
+  reachFullExtraM: number;
+  // Yaw deadzone/saturation (degrees) on the body-frame heading
+  // offset from the grab pose.
   yawDeadzoneDeg: number;
   yawSaturateDeg: number;
-  // Pitch deadzone/saturation (degrees) on the elevation angle.
-  // flight.ts climbRate applies its own matching deadzone when the
-  // result drives vertical velocity; see docs/controls.md.
+  // Pitch deadzone/saturation (degrees) on the elevation offset
+  // from the grab pose. flight.ts climbRate applies its own matching
+  // deadzone when the result drives vertical velocity.
   pitchDeadzoneDeg: number;
   pitchSaturateDeg: number;
   // Caps kept in step with flight.ts MAX_SPEED / MAX_TURN_DEG_PER_SEC
@@ -70,16 +77,15 @@ export const BROOM_CONTROL_CONFIG: BroomControlConfig = {
   pivotBackOffsetM: 0.06,
   pivotSmoothTauSec: 0.12,
   gripSmoothTauSec: 0.07,
+  bodyYawSmoothTauSec: 0.45,
   gripLocalZ: -0.20,
   neutralGripReachM: 0.35,
-  minReachM: 0.30,
-  maxReachHeadFraction: 0.52,
-  maxReachMinM: 0.60,
-  maxReachMaxM: 0.95,
-  yawDeadzoneDeg: 4,
-  yawSaturateDeg: 45,
+  reachDeadzoneM: 0.04,
+  reachFullExtraM: 0.30,
+  yawDeadzoneDeg: 5,
+  yawSaturateDeg: 40,
   pitchDeadzoneDeg: 5,
-  pitchSaturateDeg: 40,
+  pitchSaturateDeg: 35,
   maxSpeedMps: 14,
   maxTurnDegPerSec: 70,
   triggerBoostMaxMps: 4,
@@ -94,15 +100,65 @@ export function wrapDeg(a: number): number {
   return ((a + 180) % 360 + 360) % 360 - 180;
 }
 
+// Exponential smoothing of a wrapped angle toward a target.
+export function smoothAngleDeg(
+  current: number, target: number, dt: number, tauSec: number,
+): number {
+  if (!(tauSec > 0) || !(dt > 0)) return wrapDeg(target);
+  const err = wrapDeg(target - current);
+  const f = 1 - Math.exp(-dt / tauSec);
+  return wrapDeg(current + err * f);
+}
+
+// Horizontal forward for a yawRight heading: 0 → -Z, +90 → +X.
+export function yawRightToForward(yawDeg: number, out: Vec3Like = { x: 0, y: 0, z: 0 }): Vec3Like {
+  const r = (isFinite(yawDeg) ? yawDeg : 0) * (Math.PI / 180);
+  out.x = Math.sin(r);
+  out.y = 0;
+  out.z = -Math.cos(r);
+  return out;
+}
+
+// World offset → body-local: +X right, +Y up, +Z forward.
+export function worldOffsetToBody(
+  offset: Vec3Like, bodyYawDeg: number, out: Vec3Like = { x: 0, y: 0, z: 0 },
+): Vec3Like {
+  const r = (isFinite(bodyYawDeg) ? bodyYawDeg : 0) * (Math.PI / 180);
+  const s = Math.sin(r);
+  const c = Math.cos(r);
+  out.x = offset.x * c + offset.z * s;
+  out.y = offset.y;
+  out.z = offset.x * s - offset.z * c;
+  return out;
+}
+
+export function bodyOffsetToWorld(
+  body: Vec3Like, bodyYawDeg: number, out: Vec3Like = { x: 0, y: 0, z: 0 },
+): Vec3Like {
+  const r = (isFinite(bodyYawDeg) ? bodyYawDeg : 0) * (Math.PI / 180);
+  const s = Math.sin(r);
+  const c = Math.cos(r);
+  out.x = body.x * c + body.z * s;
+  out.y = body.y;
+  out.z = body.x * s - body.z * c;
+  return out;
+}
+
+// Horizontal heading of a body-local offset: 0 = ahead (+Z), + = right.
+export function bodyYawOffsetDeg(body: Vec3Like): number {
+  if (Math.hypot(body.x, body.z) < 1e-3) return 0;
+  return Math.atan2(body.x, body.z) * (180 / Math.PI);
+}
+
 // Estimated body pivot: below the head at pivotHeightRatio of the
-// head height above floorY, shifted backward along the horizontal
-// head-forward. floorY is the reference floor (rig ground plane in
+// head height above floorY, shifted backward along bodyForward
+// (horizontal). floorY is the reference floor (rig ground plane in
 // game.ts, so flight altitude does not detach the broom). Degenerate
 // head heights (<= 5 cm, e.g. overview cameras at the rig origin)
 // fall back to the head position itself.
 export function computePivot(
   headPos: Vec3Like,
-  headForward: Vec3Like,
+  bodyForward: Vec3Like,
   floorY: number,
   cfg: BroomControlConfig = BROOM_CONTROL_CONFIG,
   out: Vec3Like = { x: 0, y: 0, z: 0 },
@@ -112,8 +168,8 @@ export function computePivot(
     out.x = headPos.x; out.y = headPos.y; out.z = headPos.z;
     return out;
   }
-  let fx = headForward.x;
-  let fz = headForward.z;
+  let fx = bodyForward.x;
+  let fz = bodyForward.z;
   const fl = Math.hypot(fx, fz);
   if (!isFinite(fl) || fl < 1e-4) { fx = 0; fz = -1; } else { fx /= fl; fz /= fl; }
   out.x = headPos.x - fx * cfg.pivotBackOffsetM;
@@ -160,43 +216,129 @@ export function gripPointFromHands(
   return out;
 }
 
-// Full-speed reach (metres) for a head height: a fraction of head
-// height clamped to a sane arm-reach band.
-export function resolveMaxReachM(
-  headHeightM: number,
-  cfg: BroomControlConfig = BROOM_CONTROL_CONFIG,
-): number {
-  if (!isFinite(headHeightM) || headHeightM <= 0.05) return cfg.maxReachMinM;
-  return clampNum(cfg.maxReachHeadFraction * headHeightM, cfg.maxReachMinM, cfg.maxReachMaxM);
+// Grab session: body yaw + the pivot→hand vector captured at grab.
+export interface BroomSession {
+  gripping: boolean;
+  bodyYawReady: boolean;
+  bodyYawDeg: number;
+  grabBodyYawDeg: number;
+  grabFlightYawDeg: number;
+  hasNeutral: boolean;
+  neutralBody: Vec3Like;
+  neutralReachM: number;
 }
 
-// Speed (m/s) from pivot->grip reach: 0 at/below minReachM, full
-// maxSpeedMps at/above the resolved max reach, smoothstep between
-// (gentle lift-off from hover and gentle arrival at top speed).
-// Trigger (controllers, 0..1) adds up to triggerBoostMaxMps on top,
-// total clamped to maxSpeedMps — the flight.ts boost behaviour.
-export function speedFromReach(
-  reachM: number,
-  headHeightM: number,
+export function createBroomSession(): BroomSession {
+  return {
+    gripping: false,
+    bodyYawReady: false,
+    bodyYawDeg: 0,
+    grabBodyYawDeg: 0,
+    grabFlightYawDeg: 0,
+    hasNeutral: false,
+    neutralBody: { x: 0, y: 0, z: 0 },
+    neutralReachM: 0,
+  };
+}
+
+export function resetBroomSession(session: BroomSession): void {
+  session.gripping = false;
+  session.bodyYawReady = false;
+  session.bodyYawDeg = 0;
+  session.grabBodyYawDeg = 0;
+  session.grabFlightYawDeg = 0;
+  session.hasNeutral = false;
+  session.neutralBody.x = 0;
+  session.neutralBody.y = 0;
+  session.neutralBody.z = 0;
+  session.neutralReachM = 0;
+}
+
+export function captureNeutral(
+  session: BroomSession, pivot: Vec3Like, grip: Vec3Like,
+): void {
+  const ox = grip.x - pivot.x;
+  const oy = grip.y - pivot.y;
+  const oz = grip.z - pivot.z;
+  worldOffsetToBody({ x: ox, y: oy, z: oz }, session.bodyYawDeg, session.neutralBody);
+  const reach = Math.hypot(ox, oy, oz);
+  session.neutralReachM = isFinite(reach) ? reach : 0;
+  session.hasNeutral = true;
+}
+
+// Advance body yaw. Head yaw is only followed while idle; while
+// grabbing, body yaw equals grabBodyYaw + (flightYaw − grabFlightYaw).
+// The grab-time pivot→hand vector is captured on the first
+// evaluateBroomControl after the rising edge, once this frame's
+// pivot has been refreshed along the frozen body yaw.
+export function stepBroomSession(
+  session: BroomSession,
+  input: {
+    gripping: boolean;
+    headYawDeg: number;
+    flightYawDeg: number;
+    dt: number;
+  },
+  cfg: BroomControlConfig = BROOM_CONTROL_CONFIG,
+): BroomSession {
+  const headYaw = isFinite(input.headYawDeg) ? input.headYawDeg : 0;
+  const flightYaw = isFinite(input.flightYawDeg) ? input.flightYawDeg : 0;
+  const dt = input.dt;
+  const wantGrip = !!input.gripping;
+  const wasGripping = session.gripping;
+
+  if (!session.bodyYawReady) {
+    session.bodyYawDeg = headYaw;
+    session.bodyYawReady = true;
+  }
+
+  if (wantGrip && !wasGripping) {
+    session.grabBodyYawDeg = session.bodyYawDeg;
+    session.grabFlightYawDeg = flightYaw;
+    session.gripping = true;
+    session.hasNeutral = false;
+  } else if (wantGrip) {
+    session.bodyYawDeg = wrapDeg(
+      session.grabBodyYawDeg + wrapDeg(flightYaw - session.grabFlightYawDeg),
+    );
+    session.gripping = true;
+  } else {
+    session.bodyYawDeg = smoothAngleDeg(
+      session.bodyYawDeg, headYaw, dt, cfg.bodyYawSmoothTauSec,
+    );
+    session.gripping = false;
+    session.hasNeutral = false;
+    session.neutralReachM = 0;
+  }
+  return session;
+}
+
+// Speed (m/s) from extra reach beyond the grab pose: 0 at/below the
+// radial deadzone, full maxSpeedMps at/above reachFullExtraM,
+// smoothstep between. Trigger (controllers, 0..1) adds up to
+// triggerBoostMaxMps on top, total clamped to maxSpeedMps.
+export function speedFromExtraReach(
+  extraM: number,
   triggerValue: number,
   cfg: BroomControlConfig = BROOM_CONTROL_CONFIG,
 ): number {
-  const reach = isFinite(reachM) ? Math.max(0, reachM) : 0;
-  const maxReach = Math.max(cfg.minReachM + 0.05, resolveMaxReachM(headHeightM, cfg));
-  const t = clampNum((reach - cfg.minReachM) / (maxReach - cfg.minReachM), 0, 1);
-  const shaped = t * t * (3 - 2 * t);
+  const extra = isFinite(extraM) ? extraM : 0;
+  let base = 0;
+  if (extra > cfg.reachDeadzoneM) {
+    const span = Math.max(1e-6, cfg.reachFullExtraM - cfg.reachDeadzoneM);
+    const t = clampNum((extra - cfg.reachDeadzoneM) / span, 0, 1);
+    const shaped = t * t * (3 - 2 * t);
+    base = cfg.maxSpeedMps * shaped;
+  }
   const boost = clampNum(triggerValue || 0, 0, 1) * cfg.triggerBoostMaxMps;
-  return clampNum(cfg.maxSpeedMps * shaped + boost, 0, cfg.maxSpeedMps);
+  return clampNum(base + boost, 0, cfg.maxSpeedMps);
 }
 
-// Heading of a direction in yawRight degrees (see header).
+// Heading of a (world) direction in yawRight degrees (see header).
 export function yawRightDeg(dir: Vec3Like): number {
   return Math.atan2(dir.x, -dir.z) * (180 / Math.PI);
 }
 
-// Signed yaw error of a flight direction vs the current heading,
-// wrapped to [-180, 180). Positive = direction is right of heading
-// = turn right. Near-vertical directions carry no yaw: error 0.
 export function yawErrorDeg(dir: Vec3Like, headingDeg: number): number {
   if (Math.hypot(dir.x, dir.z) < 1e-3) return 0;
   return wrapDeg(yawRightDeg(dir) - headingDeg);
@@ -215,31 +357,28 @@ export function turnRateFromYawError(
   return Math.sign(errorDeg) * cfg.maxTurnDegPerSec * t;
 }
 
-// Elevation of a direction in degrees: positive = pointing up.
+// Elevation of a direction (or body-local offset) in degrees:
+// positive = pointing up.
 export function elevationDeg(dir: Vec3Like): number {
   const len = Math.hypot(dir.x, dir.y, dir.z);
   if (!(len > 1e-9)) return 0;
   return Math.asin(clampNum(dir.y / len, -1, 1)) * (180 / Math.PI);
 }
 
-// Pitch control (degrees, positive = climb) from the pivot->grip
-// elevation: 0 below minReachM (no meaningful hand direction when
-// pulled in) and inside the pitch deadzone, clamped at saturation.
+// Pitch control (degrees, positive = climb) from the elevation
+// offset vs the grab pose: 0 inside the pitch deadzone, clamped.
 export function pitchControlDeg(
-  elevation: number,
-  reachM: number,
+  elevOffsetDeg: number,
   cfg: BroomControlConfig = BROOM_CONTROL_CONFIG,
 ): number {
-  if (!isFinite(reachM) || reachM < cfg.minReachM) return 0;
-  if (!isFinite(elevation) || Math.abs(elevation) <= cfg.pitchDeadzoneDeg) return 0;
-  return clampNum(elevation, -cfg.pitchSaturateDeg, cfg.pitchSaturateDeg);
+  if (!isFinite(elevOffsetDeg) || Math.abs(elevOffsetDeg) <= cfg.pitchDeadzoneDeg) return 0;
+  return clampNum(elevOffsetDeg, -cfg.pitchSaturateDeg, cfg.pitchSaturateDeg);
 }
 
 export interface BroomControlInput {
   pivot: Vec3Like;
   grip: Vec3Like | null;
-  headingDeg: number;
-  headHeightM: number;
+  session: BroomSession;
   triggerValue: number;
   gripping: boolean;
 }
@@ -247,6 +386,7 @@ export interface BroomControlInput {
 export interface BroomControlResult {
   gripping: boolean;
   reachM: number;
+  extraReachM: number;
   dir: Vec3Like | null;
   yawErrorDeg: number;
   turnRateDegPerSec: number;
@@ -254,43 +394,59 @@ export interface BroomControlResult {
   speedMps: number;
 }
 
+function zeroResult(r: BroomControlResult): BroomControlResult {
+  r.gripping = false; r.reachM = 0; r.extraReachM = 0; r.dir = null;
+  r.yawErrorDeg = 0; r.turnRateDegPerSec = 0; r.pitchDeg = 0; r.speedMps = 0;
+  return r;
+}
+
 // One control evaluation for a frame. No grip (or grip released)
 // coasts: speed/turn/pitch targets all zero, so the caller's output
-// smoothing eases the broom to a hover. Below minReachM the hand
-// direction is ignored (turn/pitch 0) and speed is hover + boost.
+// smoothing eases the broom to a hover. A still hand at the recorded
+// grab pose is also zero. Offsets are body-frame vs the grab vector.
 export function evaluateBroomControl(
   input: BroomControlInput,
   cfg: BroomControlConfig = BROOM_CONTROL_CONFIG,
   out?: BroomControlResult,
 ): BroomControlResult {
   const r: BroomControlResult = out ?? {
-    gripping: false, reachM: 0, dir: null, yawErrorDeg: 0,
+    gripping: false, reachM: 0, extraReachM: 0, dir: null, yawErrorDeg: 0,
     turnRateDegPerSec: 0, pitchDeg: 0, speedMps: 0,
   };
-  r.gripping = false; r.reachM = 0; r.yawErrorDeg = 0;
-  r.turnRateDegPerSec = 0; r.pitchDeg = 0; r.speedMps = 0;
   if (!input.gripping || !input.grip || !input.pivot) {
-    r.dir = null;
-    return r;
+    return zeroResult(r);
   }
+  if (!input.session.hasNeutral) captureNeutral(input.session, input.pivot, input.grip);
   const dx = input.grip.x - input.pivot.x;
   const dy = input.grip.y - input.pivot.y;
   const dz = input.grip.z - input.pivot.z;
   const reach = Math.hypot(dx, dy, dz);
   r.gripping = true;
   r.reachM = isFinite(reach) ? reach : 0;
+  r.extraReachM = r.reachM - input.session.neutralReachM;
+  r.speedMps = speedFromExtraReach(r.extraReachM, input.triggerValue, cfg);
   if (!(reach > 1e-4)) {
     r.dir = null;
-    r.speedMps = speedFromReach(0, input.headHeightM, input.triggerValue, cfg);
+    r.yawErrorDeg = 0;
+    r.turnRateDegPerSec = 0;
+    r.pitchDeg = 0;
     return r;
   }
   if (!r.dir) r.dir = { x: 0, y: 0, z: 0 };
   r.dir.x = dx / reach; r.dir.y = dy / reach; r.dir.z = dz / reach;
-  const err = yawErrorDeg(r.dir, input.headingDeg);
-  r.yawErrorDeg = err;
-  r.turnRateDegPerSec = reach >= cfg.minReachM ? turnRateFromYawError(err, cfg) : 0;
-  r.pitchDeg = pitchControlDeg(elevationDeg(r.dir), reach, cfg);
-  r.speedMps = speedFromReach(reach, input.headHeightM, input.triggerValue, cfg);
+
+  const body = worldOffsetToBody(
+    { x: dx, y: dy, z: dz }, input.session.bodyYawDeg,
+  );
+  const yawNow = bodyYawOffsetDeg(body);
+  const yawNeutral = bodyYawOffsetDeg(input.session.neutralBody);
+  const yawErr = wrapDeg(yawNow - yawNeutral);
+  r.yawErrorDeg = yawErr;
+  r.turnRateDegPerSec = turnRateFromYawError(yawErr, cfg);
+
+  const elevNow = elevationDeg(body);
+  const elevNeutral = elevationDeg(input.session.neutralBody);
+  r.pitchDeg = pitchControlDeg(wrapDeg(elevNow - elevNeutral), cfg);
   return r;
 }
 

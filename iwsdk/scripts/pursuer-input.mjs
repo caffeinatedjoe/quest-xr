@@ -189,6 +189,29 @@ export async function run({ page }) {
   }
   if (!grabbed) return [{ mode, seed, error: 'never grabbed', cal }];
 
+  // Grab-relative virtual joystick: the pose at grab is hover.
+  // Extra −Z reach is throttle; ±X is yaw; ±Y is pitch. Orientation
+  // is unused (kept only so the emulator has a valid pose).
+  const grabX = isHand ? 0.12 : 0.1;
+  const grabY = 0.95;
+  const idleOrient = isHand ? handOrient([0, 0, -1]) : { x: 0, y: 0, z: 0, w: 1 };
+
+  function stickLocal(dYaw, dPitch, pushDist, yawSign, pitchSign) {
+    return {
+      x: grabX + (dYaw / 40) * 0.28 * (yawSign || 1),
+      y: grabY + (dPitch / 35) * 0.20 * (pitchSign || 1),
+      z: grabZ - pushDist,
+    };
+  }
+  function toWorld(local, headingDeg) {
+    const h = (headingDeg * Math.PI) / 180;
+    return {
+      x: local.x * Math.cos(h) - local.z * Math.sin(h),
+      y: local.y,
+      z: local.x * Math.sin(h) + local.z * Math.cos(h),
+    };
+  }
+
   // --- Calibration (once per mode): steering signs + pose space model.
   async function applyFor(ms, makePose) {
     const t0 = Date.now();
@@ -197,46 +220,32 @@ export async function run({ page }) {
   if (!cal) {
     const st0 = await read();
     const h0 = st0.headingDeg;
-    if (isHand) {
-      const rightFwd = [0.98, 0, -0.17];
-      await applyFor(1400, () => writePose({ x: 0.12, y: 0.95, z: grabZ - 0.34 }, handOrient(rightFwd)));
-      const st1 = await read();
-      const d1 = wrap(st1.headingDeg - h0);
-      await applyFor(1200, () => writePose({ x: 0.12, y: 0.95, z: grabZ - 0.34 }, handOrient(rightFwd)));
-      const st2 = await read();
-      const d2 = wrap(st2.headingDeg - st1.headingDeg);
-      cal = { world: d1 * d2 < 0, yawFlip: d1 > 0 ? 1 : -1, pitchFlip: 1, pushWorld: true };
-      // Pitch test: fingers tilted up 35 deg, level.
-      const y0 = (await read()).rigPosition.y;
-      await applyFor(1200, () => writePose({ x: 0.12, y: 0.95, z: grabZ - 0.34 }, handOrient([0, 0.57, -0.82])));
-      const y1 = (await read()).rigPosition.y;
-      cal.pitchFlip = y1 >= y0 ? 1 : -1;
-    } else {
-      const qRight = quatFromYawPitch(40, 0, -1); // candidate: device yaw -40 (three Y)
-      await applyFor(1400, () => writePose({ x: 0.1, y: 0.95, z: grabZ - 0.34 }, qRight));
-      const st1 = await read();
-      const d1 = wrap(st1.headingDeg - h0);
-      await applyFor(1200, () => writePose({ x: 0.1, y: 0.95, z: grabZ - 0.34 }, qRight));
-      const st2 = await read();
-      const d2 = wrap(st2.headingDeg - st1.headingDeg);
-      // qRight is device yaw -40. If heading fell, yawRight decreased:
-      // device yaw = -yawRight (candidate correct). world-model if the
-      // same device pose reverses turn after heading changed.
-      cal = { world: d1 * d2 < 0, yawConv: d1 < 0 ? -1 : 1, pitchSign: 1, pushWorld: true };
-      const y0 = (await read()).rigPosition.y;
-      await applyFor(1200, () => writePose({ x: 0.1, y: 0.95, z: grabZ - 0.34 }, quatFromYawPitch(0, 35, cal.yawConv)));
-      const y1 = (await read()).rigPosition.y;
-      cal.pitchSign = y1 >= y0 ? 1 : -1;
-      // Push-space test: at nonzero heading, push along world fwd vs -Z.
-      const sp0 = (await read()).speed;
-      cal.pushWorld = true;
-      void sp0;
-    }
+    // Deflect the stick to the local +X side of the grab pose (and
+    // push for speed so climbRate has something to work with).
+    const rightLocal = stickLocal(25, 0, 0.30, 1, 1);
+    await applyFor(1400, () => writePose(rightLocal, idleOrient));
+    const st1 = await read();
+    const d1 = wrap(st1.headingDeg - h0);
+    await applyFor(1200, () => writePose(rightLocal, idleOrient));
+    const st2 = await read();
+    const d2 = wrap(st2.headingDeg - st1.headingDeg);
+    cal = {
+      world: d1 * d2 < 0,
+      yawSign: d1 > 0 ? 1 : -1,
+      yawFlip: d1 > 0 ? 1 : -1,
+      pitchSign: 1,
+      pitchFlip: 1,
+      pushWorld: true,
+    };
+    const y0 = (await read()).rigPosition.y;
+    const upLocal = stickLocal(0, 25, 0.30, cal.yawSign, 1);
+    await applyFor(1200, () => writePose(upLocal, idleOrient));
+    const y1 = (await read()).rigPosition.y;
+    cal.pitchSign = y1 >= y0 ? 1 : -1;
+    cal.pitchFlip = cal.pitchSign;
     console.log('CAL_JSON ' + JSON.stringify(cal));
     // Re-centre: stop turning/climbing, keep full push.
-    await applyFor(600, () => (isHand
-      ? writePose({ x: 0.12, y: 0.95, z: grabZ - 0.34 }, handOrient([0, 0, -1]))
-      : writePose({ x: 0.1, y: 0.95, z: grabZ - 0.34 }, { x: 0, y: 0, z: 0, w: 1 })));
+    await applyFor(600, () => writePose(stickLocal(0, 0, 0.30, 1, 1), idleOrient));
   }
 
   // --- Chase loop on real input.
@@ -252,7 +261,7 @@ export async function run({ page }) {
   let wasClose = false;
   let writes = 0;
   let lastWrite = 0;
-  let prevPointing = { x: 0, y: 0, z: -1 };
+  let prevGrip = { x: grabX, y: grabY, z: grabZ - 0.30 };
   while (Date.now() - t0 < capMs) {
     const st = await read();
     if (st.catches > startCatches) { caught = true; catchGameTime = st.timeSec; break; }
@@ -268,12 +277,16 @@ export async function run({ page }) {
     const ty = sp.y + sv.y * lead;
     const tz = sp.z + sv.z * lead;
     // Aim the broom TIP (catch radius 0.6 m around it), not the head:
-    // tip rig-local ~= grip + 1.05 * pointing (previous decision).
+    // tip ≈ grip + 1.05 * normalize(grip − hip pivot).
     const hRad = (st.headingDeg * Math.PI) / 180;
+    const px = 0, py = 0.8, pz = 0.06;
+    let dx = prevGrip.x - px, dy = prevGrip.y - py, dz = prevGrip.z - pz;
+    const dl = Math.hypot(dx, dy, dz) || 1;
+    dx /= dl; dy /= dl; dz /= dl;
     const tipLocal = {
-      x: (isHand ? 0.12 : 0.1) + 1.05 * prevPointing.x,
-      y: 0.95 + 1.05 * prevPointing.y,
-      z: (grabZ - 0.3) + 1.05 * prevPointing.z,
+      x: prevGrip.x + 1.05 * dx,
+      y: prevGrip.y + 1.05 * dy,
+      z: prevGrip.z + 1.05 * dz,
     };
     const tipWorld = {
       x: st.rigPosition.x + tipLocal.x * Math.cos(hRad) - tipLocal.z * Math.sin(hRad),
@@ -289,49 +302,14 @@ export async function run({ page }) {
     const dPitch = clamp(elev * (dHead < 6 ? 1.9 : 1.4), -38, 38);
     const hardTurn = Math.abs(diff) > 70;
     const pushDist = hardTurn ? 0.24 : 0.34;
-    prevPointing = {
-      x: Math.sin(dYaw * Math.PI / 180) * Math.cos(dPitch * Math.PI / 180),
-      y: Math.sin(dPitch * Math.PI / 180),
-      z: -Math.cos(dYaw * Math.PI / 180) * Math.cos(dPitch * Math.PI / 180),
-    };
+    const local = stickLocal(dYaw, dPitch, pushDist, cal.yawSign || cal.yawFlip || 1, cal.pitchSign || cal.pitchFlip || 1);
+    prevGrip = local;
     const now = Date.now();
     if (now - lastWrite >= 60) {
       lastWrite = now;
       writes++;
-      if (isHand) {
-        const rigVec = {
-          x: Math.sin(dYaw * Math.PI / 180) * Math.cos(dPitch * Math.PI / 180),
-          y: Math.sin(dPitch * Math.PI / 180),
-          z: -Math.cos(dYaw * Math.PI / 180) * Math.cos(dPitch * Math.PI / 180),
-        };
-        let fingers = [rigVec.x, rigVec.y, rigVec.z];
-        let pos;
-        const h = (st.headingDeg * Math.PI) / 180;
-        const rotY = (v) => [v.x * Math.cos(h) - v.z * Math.sin(h), v.y, v.x * Math.sin(h) + v.z * Math.cos(h)];
-        if (cal.world) {
-          const w = rotY(rigVec);
-          fingers = w;
-          const lp = rotY({ x: 0.12, y: 0.95, z: grabZ - pushDist });
-          pos = { x: lp[0], y: lp[1], z: lp[2] };
-        } else {
-          pos = { x: 0.12, y: 0.95, z: grabZ - pushDist };
-        }
-        if (cal.yawFlip && cal.yawFlip < 0) fingers = [-fingers[0], fingers[1], fingers[2]];
-        if (cal.pitchFlip && cal.pitchFlip < 0) fingers = [fingers[0], -fingers[1], fingers[2]];
-        await writePose(pos, handOrient(fingers));
-      } else {
-        const yawRightTarget = cal.world ? st.headingDeg + dYaw : dYaw;
-        const q = quatFromYawPitch(yawRightTarget, dPitch * (cal.pitchSign || 1), -1);
-        let pos;
-        if (cal.world) {
-          const h = (st.headingDeg * Math.PI) / 180;
-          const lx = 0.1, lz = grabZ - pushDist;
-          pos = { x: lx * Math.cos(h) - lz * Math.sin(h), y: 0.95, z: lx * Math.sin(h) + lz * Math.cos(h) };
-        } else {
-          pos = { x: 0.1, y: 0.95, z: grabZ - pushDist };
-        }
-        await writePose(pos, q);
-      }
+      const pos = cal.world ? toWorld(local, st.headingDeg) : local;
+      await writePose(pos, idleOrient);
     }
     if (writes % 30 === 0) console.log('DBG ' + JSON.stringify({ heading: Math.round(st.headingDeg), diff: Math.round(diff), dYaw: Math.round(dYaw), dPitch: Math.round(dPitch), speed: Math.round(st.speed * 10) / 10, dist: Math.round(dHead * 10) / 10, rigY: Math.round(st.rigPosition.y * 10) / 10, snitchY: Math.round(sp.y * 10) / 10 }));
     await sleep(70);

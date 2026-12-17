@@ -1,4 +1,4 @@
-// broom-control-test.mjs — pivot->grip broom control math.
+// broom-control-test.mjs — grab-relative (virtual joystick) broom math.
 // Pure Node tests for src/broom-control.ts (no three.js), wired into
 // `npm test`. Run: node --experimental-strip-types test/broom-control-test.mjs
 import * as C from "../src/broom-control.ts";
@@ -12,33 +12,43 @@ const near = (a, b, eps = 1e-6) => Math.abs(a - b) <= eps;
 // --- Config sanity ---
 check("config pivot ratio 0.50", cfg.pivotHeightRatio === 0.50);
 check("config caps match flight (14 m/s, 70 deg/s, boost 4)", cfg.maxSpeedMps === 14 && cfg.maxTurnDegPerSec === 70 && cfg.triggerBoostMaxMps === 4);
+check("config grab-relative extras (deadzone 4 cm, full 30 cm)", cfg.reachDeadzoneM === 0.04 && cfg.reachFullExtraM === 0.30);
+check("config yaw/pitch deadzones match flight.ts", cfg.yawDeadzoneDeg === 5 && cfg.pitchDeadzoneDeg === 5);
 
-// --- Pivot height from head height ---
+// --- Pivot height from head height; back-offset along BODY forward ---
 {
   const p = C.computePivot({ x: 0, y: 1.65, z: 0 }, { x: 0, y: 0, z: -1 }, 0);
   check("standing pivot at 50% of 1.65 m head height", near(p.y, 0.825) && near(p.x, 0), JSON.stringify(p));
   check("standing pivot offset backward (+Z) by 6 cm", near(p.z, 0.06), r3(p.z));
 }
 {
-  // Seated: same ratio of the lower current head height.
   const p = C.computePivot({ x: 0, y: 1.20, z: 0 }, { x: 0, y: 0, z: -1 }, 0);
   check("seated pivot at 50% of 1.20 m head height", near(p.y, 0.60), JSON.stringify(p));
 }
 {
-  // Flying: floor reference travels with rig altitude, so the pivot
-  // stays ~0.825 m below the head instead of sinking toward y=0.
   const p = C.computePivot({ x: 0, y: 11.65, z: 0 }, { x: 0, y: 0, z: -1 }, 10);
   check("at altitude pivot stays under head (floorY=rig y)", near(p.y, 10.825), JSON.stringify(p));
 }
 {
-  // Backward offset follows head yaw, not rig forward: looking +X
-  // puts the pivot 6 cm toward -X.
-  const p = C.computePivot({ x: 0, y: 1.65, z: 0 }, { x: 1, y: -0.4, z: 0 }, 0);
-  check("pivot back-offset follows head horizontal yaw", near(p.x, -0.06) && near(p.z, 0) && near(p.y, 0.825), JSON.stringify(p));
+  // Body facing +X: pivot 6 cm toward -X, even if the head looks elsewhere.
+  const p = C.computePivot({ x: 0, y: 1.65, z: 0 }, { x: 1, y: 0, z: 0 }, 0);
+  check("pivot back-offset follows body forward, not head", near(p.x, -0.06) && near(p.z, 0) && near(p.y, 0.825), JSON.stringify(p));
 }
 {
   const p = C.computePivot({ x: 1, y: 0, z: 2 }, { x: 0, y: 0, z: -1 }, 0);
   check("degenerate head height falls back to head pos", near(p.x, 1) && near(p.y, 0) && near(p.z, 2), JSON.stringify(p));
+}
+
+// --- Body frame ---
+{
+  const b = C.worldOffsetToBody({ x: 0, y: 0.1, z: -0.5 }, 0);
+  check("body frame at yaw 0: world -Z is forward +Z", near(b.x, 0) && near(b.y, 0.1) && near(b.z, 0.5), JSON.stringify(b));
+  const w = C.bodyOffsetToWorld(b, 0);
+  check("body↔world inverse at yaw 0", near(w.x, 0) && near(w.z, -0.5));
+  const b90 = C.worldOffsetToBody({ x: 0.5, y: 0, z: 0 }, 90);
+  check("body frame at yaw 90: world +X is forward", near(b90.x, 0, 1e-9) && near(b90.z, 0.5, 1e-9), JSON.stringify(b90));
+  check("body yaw of ahead offset is 0", near(C.bodyYawOffsetDeg({ x: 0, y: 0, z: 0.5 }), 0));
+  check("body yaw of right offset is +90", near(C.bodyYawOffsetDeg({ x: 0.5, y: 0, z: 0 }), 90));
 }
 
 // --- Pivot/grip smoothing ---
@@ -67,107 +77,182 @@ check("config caps match flight (14 m/s, 70 deg/s, boost 4)", cfg.maxSpeedMps ==
   check("neither gripping -> null", C.gripPointFromHands(L, R, false, false) === null);
 }
 
-// --- Heading follows pivot->grip yaw ---
 const pivot = { x: 0, y: 0.8, z: 0 };
-const dirFromYawPitch = (yawDeg, pitchDeg = 0, len = 0.6) => {
+const dt = 1 / 72;
+
+function grabAt(grip, extra = {}) {
+  const session = C.createBroomSession();
+  C.stepBroomSession(session, {
+    gripping: true, headYawDeg: 0, flightYawDeg: 0, dt, ...extra,
+  });
+  // Capture the grab-time vector the same way game.ts does: after
+  // the session has frozen body yaw, evaluate once at this pose.
+  C.evaluateBroomControl({
+    pivot, grip, session, triggerValue: 0, gripping: true,
+  });
+  return session;
+}
+
+function evaluate(session, grip, extra = {}) {
+  return C.evaluateBroomControl({
+    pivot, grip, session, triggerValue: 0, gripping: grip != null, ...extra,
+  });
+}
+
+function dirFromYawPitch(yawDeg, pitchDeg = 0, len = 0.6) {
   const y = yawDeg * Math.PI / 180, p = pitchDeg * Math.PI / 180;
   return {
     x: pivot.x + len * Math.cos(p) * Math.sin(y),
     y: pivot.y + len * Math.sin(p),
     z: pivot.z - len * Math.cos(p) * Math.cos(y),
   };
-};
-function evaluate(grip, headingDeg = 0, extra = {}) {
-  return C.evaluateBroomControl({
-    pivot, grip, headingDeg, headHeightM: 1.65, triggerValue: 0, gripping: grip != null, ...extra,
-  });
-}
-{
-  const ahead = evaluate(dirFromYawPitch(0));
-  check("grip straight ahead -> no turn, level", ahead.turnRateDegPerSec === 0 && ahead.pitchDeg === 0 && near(ahead.yawErrorDeg, 0), JSON.stringify(ahead));
-  const right = evaluate(dirFromYawPitch(30));
-  check("grip 30 deg right -> yaw error +30, turn right", near(right.yawErrorDeg, 30, 1e-9) && right.turnRateDegPerSec > 0, r3(right.turnRateDegPerSec));
-  const left = evaluate(dirFromYawPitch(-30));
-  check("grip 30 deg left -> turn left", near(left.yawErrorDeg, -30, 1e-9) && left.turnRateDegPerSec < 0, r3(left.turnRateDegPerSec));
-  // Rig already turned 90 deg right, hand still ahead of body:
-  // desired and heading rotate together, error stays 0.
-  const turned = evaluate(dirFromYawPitch(90), 90);
-  check("hand ahead of turned body -> no feedback turn", near(turned.yawErrorDeg, 0, 1e-9) && turned.turnRateDegPerSec === 0);
-  const sat = evaluate(dirFromYawPitch(90));
-  check("grip 90 deg right -> turn saturates at 70 deg/s", sat.turnRateDegPerSec === 70, r3(sat.turnRateDegPerSec));
-  const behind = evaluate(dirFromYawPitch(180));
-  check("grip behind -> |turn| saturates without sign flip-flop", Math.abs(behind.turnRateDegPerSec) === 70, r3(behind.turnRateDegPerSec));
 }
 
-// --- Pitch up/down ---
+// --- Still hand at grab pose gives zero velocity ---
 {
-  const up = evaluate(dirFromYawPitch(0, 25));
-  check("grip raised 25 deg -> climb pitch", up.pitchDeg > 0 && near(up.pitchDeg, 25, 1e-9) && C.elevationDeg(up.dir) > 0, r3(up.pitchDeg));
-  const down = evaluate(dirFromYawPitch(0, -25));
-  check("grip lowered 25 deg -> dive pitch", down.pitchDeg < 0 && near(down.pitchDeg, -25, 1e-9), r3(down.pitchDeg));
-  const level = evaluate(dirFromYawPitch(0, 3));
-  check("elevation inside pitch deadzone -> 0", level.pitchDeg === 0);
-  const steep = evaluate(dirFromYawPitch(0, 70));
-  check("elevation clamps at pitch saturation", steep.pitchDeg === cfg.pitchSaturateDeg, r3(steep.pitchDeg));
+  const grip = dirFromYawPitch(20, 12, 0.55);
+  const session = grabAt(grip);
+  const still = evaluate(session, grip);
+  check("still hand at grab pose -> speed 0", still.speedMps === 0, r3(still.speedMps));
+  check("still hand at grab pose -> turn 0", still.turnRateDegPerSec === 0, r3(still.turnRateDegPerSec));
+  check("still hand at grab pose -> pitch 0", still.pitchDeg === 0, r3(still.pitchDeg));
+  check("still hand extra reach is 0", near(still.extraReachM, 0, 1e-9), r3(still.extraReachM));
 }
 
-// --- Deadzone: yaw, pitch-by-reach, hover reach ---
+// --- Reach beyond grab distance: positive speed, monotonic, clamped ---
 {
-  const smallYaw = evaluate(dirFromYawPitch(3));
-  check("yaw error inside deadzone -> no turn", smallYaw.turnRateDegPerSec === 0, r3(smallYaw.yawErrorDeg));
-  const justOut = evaluate(dirFromYawPitch(10));
-  check("yaw just outside deadzone -> gentle proportional turn", justOut.turnRateDegPerSec > 0 && justOut.turnRateDegPerSec < 20, r3(justOut.turnRateDegPerSec));
-  // Hand pulled in close but off to the side and up: no direction.
-  const close = C.evaluateBroomControl({
-    pivot, grip: { x: 0.15, y: 0.95, z: 0 }, headingDeg: 0, headHeightM: 1.65, triggerValue: 0, gripping: true,
-  });
-  check("reach inside min -> hover: speed/turn/pitch all 0", close.speedMps === 0 && close.turnRateDegPerSec === 0 && close.pitchDeg === 0, JSON.stringify(close));
-}
-
-// --- Speed monotonic with reach, clamped ---
-{
-  const reaches = [0, 0.1, 0.29, 0.30, 0.4, 0.5, 0.6, 0.7, 0.8, 0.858, 0.95, 1.3];
-  const speeds = reaches.map(r => C.speedFromReach(r, 1.65, 0));
+  const grabGrip = dirFromYawPitch(0, 0, 0.50);
+  const session = grabAt(grabGrip);
+  const extras = [0, 0.02, 0.04, 0.05, 0.10, 0.20, 0.30, 0.45, 0.80];
+  const speeds = extras.map((e) => C.speedFromExtraReach(e, 0));
   let mono = true;
   for (let i = 1; i < speeds.length; i++) if (speeds[i] < speeds[i - 1] - 1e-12) mono = false;
-  check("speed non-decreasing with reach", mono, speeds.map(r3).join(","));
-  check("speed 0 at/below min reach", speeds[0] === 0 && speeds[2] === 0 && C.speedFromReach(cfg.minReachM, 1.65, 0) === 0);
-  check("speed full 14 at/above max reach, never above", speeds[speeds.length - 1] === 14 && speeds.every(s => s <= 14));
-  check("mid reach gives mid speed (smooth curve)", C.speedFromReach(0.58, 1.65, 0) > 4 && C.speedFromReach(0.58, 1.65, 0) < 10, r3(C.speedFromReach(0.58, 1.65, 0)));
-  // evaluate() agrees: extended arm at full reach is fast.
-  const fast = evaluate({ x: 0, y: 0.8, z: -0.95 });
-  check("extended arm -> near top speed", fast.speedMps > 13, r3(fast.speedMps));
-  const pulled = evaluate({ x: 0, y: 0.8, z: -0.32 });
-  check("arm pulled in -> near hover", pulled.speedMps < 0.5, r3(pulled.speedMps));
-}
-{
-  // Seated pilot: max reach scales down with head height.
-  const seatedMax = C.resolveMaxReachM(1.20);
-  check("seated max reach < standing max reach", seatedMax < C.resolveMaxReachM(1.65), r3(seatedMax) + " vs " + r3(C.resolveMaxReachM(1.65)));
-  check("seated full speed at seated max reach", C.speedFromReach(seatedMax, 1.20, 0) === 14);
-  check("max reach clamped to band for extreme heights", C.resolveMaxReachM(3) === cfg.maxReachMaxM && C.resolveMaxReachM(0.8) === cfg.maxReachMinM);
-}
-{
-  // Trigger boost kept from flight.ts, still capped.
-  check("trigger alone at hover reach -> +4 m/s boost", C.speedFromReach(0, 1.65, 1) === 4);
-  check("trigger boost never exceeds top speed", C.speedFromReach(2, 1.65, 1) === 14);
-  check("trigger value clamped to 0..1", C.speedFromReach(0, 1.65, 9) === 4 && C.speedFromReach(0.5, 1.65, -2) > 0);
+  check("speed non-decreasing with extra reach", mono, speeds.map(r3).join(","));
+  check("speed 0 at/below reach deadzone", speeds[0] === 0 && speeds[1] === 0 && C.speedFromExtraReach(cfg.reachDeadzoneM, 0) === 0);
+  check("speed full 14 at/above full extra, never above", speeds[speeds.length - 1] === 14 && speeds.every((s) => s <= 14));
+  const pushed = evaluate(session, dirFromYawPitch(0, 0, 0.50 + 0.30));
+  check("reach +30 cm from grab -> top speed", pushed.speedMps === 14, r3(pushed.speedMps));
+  const mid = evaluate(session, dirFromYawPitch(0, 0, 0.50 + 0.17));
+  check("mid extra reach gives mid speed", mid.speedMps > 4 && mid.speedMps < 12, r3(mid.speedMps));
 }
 
-// --- No grip coasts ---
+// --- Pulling back toward / inside grab distance slows you to hover ---
 {
+  const grabGrip = dirFromYawPitch(0, 0, 0.55);
+  const session = grabAt(grabGrip);
+  const pulled = evaluate(session, dirFromYawPitch(0, 0, 0.40));
+  check("pulling closer than grab reach -> hover", pulled.speedMps === 0 && pulled.extraReachM < 0, r3(pulled.extraReachM));
+  const toward = evaluate(session, dirFromYawPitch(0, 0, 0.56));
+  check("tiny extra inside deadzone -> still hover", toward.speedMps === 0, r3(toward.speedMps));
+  check("negative extra reach maps to 0 speed", C.speedFromExtraReach(-0.2, 0) === 0);
+}
+
+{
+  check("trigger alone at grab reach -> +4 m/s boost", C.speedFromExtraReach(0, 1) === 4);
+  check("trigger boost never exceeds top speed", C.speedFromExtraReach(1, 1) === 14);
+  check("trigger value clamped to 0..1", C.speedFromExtraReach(0, 9) === 4 && C.speedFromExtraReach(0.2, -2) >= 0);
+}
+
+// --- Left / right of neutral direction: opposite yaw rates ---
+{
+  const grabGrip = dirFromYawPitch(15, 0, 0.55);
+  const session = grabAt(grabGrip);
+  const right = evaluate(session, dirFromYawPitch(15 + 25, 0, 0.55));
+  const left = evaluate(session, dirFromYawPitch(15 - 25, 0, 0.55));
+  check("hand right of grab pose -> turn right", right.turnRateDegPerSec > 0 && near(right.yawErrorDeg, 25, 1e-6), r3(right.turnRateDegPerSec));
+  check("hand left of grab pose -> turn left", left.turnRateDegPerSec < 0 && near(left.yawErrorDeg, -25, 1e-6), r3(left.turnRateDegPerSec));
+  check("left and right offsets give opposite yaw rates", Math.sign(right.turnRateDegPerSec) === -Math.sign(left.turnRateDegPerSec)
+    && near(Math.abs(right.turnRateDegPerSec), Math.abs(left.turnRateDegPerSec), 1e-6));
+  const sat = evaluate(session, dirFromYawPitch(15 + 90, 0, 0.55));
+  check("large yaw offset saturates at 70 deg/s", sat.turnRateDegPerSec === 70, r3(sat.turnRateDegPerSec));
+}
+
+// --- Up / down of grab pose: pitch ---
+{
+  const grabGrip = dirFromYawPitch(0, 8, 0.55);
+  const session = grabAt(grabGrip);
+  const up = evaluate(session, dirFromYawPitch(0, 8 + 20, 0.55));
+  const down = evaluate(session, dirFromYawPitch(0, 8 - 20, 0.55));
+  check("raising hand vs grab pose -> climb pitch", up.pitchDeg > 0 && near(up.pitchDeg, 20, 1e-6), r3(up.pitchDeg));
+  check("lowering hand vs grab pose -> dive pitch", down.pitchDeg < 0 && near(down.pitchDeg, -20, 1e-6), r3(down.pitchDeg));
+  const steep = evaluate(session, dirFromYawPitch(0, 8 + 70, 0.55));
+  check("pitch offset clamps at saturation", steep.pitchDeg === cfg.pitchSaturateDeg, r3(steep.pitchDeg));
+}
+
+// --- Deadzone ---
+{
+  const grabGrip = dirFromYawPitch(0, 0, 0.55);
+  const session = grabAt(grabGrip);
+  const smallYaw = evaluate(session, dirFromYawPitch(4, 0, 0.55));
+  check("yaw offset inside deadzone -> no turn", smallYaw.turnRateDegPerSec === 0, r3(smallYaw.yawErrorDeg));
+  const justOut = evaluate(session, dirFromYawPitch(10, 0, 0.55));
+  check("yaw just outside deadzone -> gentle proportional turn", justOut.turnRateDegPerSec > 0 && justOut.turnRateDegPerSec < 20, r3(justOut.turnRateDegPerSec));
+  const smallPitch = evaluate(session, dirFromYawPitch(0, 4, 0.55));
+  check("pitch offset inside deadzone -> 0", smallPitch.pitchDeg === 0, r3(smallPitch.pitchDeg));
+  const smallReach = evaluate(session, dirFromYawPitch(0, 0, 0.55 + 0.03));
+  check("extra reach inside deadzone -> hover", smallReach.speedMps === 0, r3(smallReach.extraReachM));
+}
+
+// --- Head turn alone does not steer ---
+{
+  const grip = dirFromYawPitch(10, 0, 0.55);
+  const session = grabAt(grip, { headYawDeg: 0, flightYawDeg: 0 });
+  // Player looks 40° right: head yaw changes, flight yaw does not,
+  // grip stays put, pivot is still computed from body forward.
+  C.stepBroomSession(session, {
+    gripping: true, headYawDeg: 40, flightYawDeg: 0, dt,
+  });
+  const looked = evaluate(session, grip);
+  check("head turn alone does not change body yaw", near(session.bodyYawDeg, 0, 1e-9), r3(session.bodyYawDeg));
+  check("head turn alone does not steer", looked.turnRateDegPerSec === 0 && near(looked.yawErrorDeg, 0, 1e-6), r3(looked.yawErrorDeg));
+  check("head turn alone does not add speed", looked.speedMps === 0);
+}
+
+// --- Flight yaw advances body yaw so a held offset does not cancel ---
+{
+  const grip0 = dirFromYawPitch(0, 0, 0.55);
+  const session = grabAt(grip0);
+  // Rig has yawed 30° right; the physical hand rotated with the origin
+  // so the world pivot→grip is now 30° right of world -Z.
+  const pivotTurned = { x: 0, y: 0.8, z: 0 };
+  const gripTurned = dirFromYawPitch(30, 0, 0.55);
+  C.stepBroomSession(session, {
+    gripping: true, headYawDeg: 30, flightYawDeg: 30, dt,
+  });
+  const held = C.evaluateBroomControl({
+    pivot: pivotTurned, grip: gripTurned, session, triggerValue: 0, gripping: true,
+  });
+  check("flight yaw updates body yaw", near(session.bodyYawDeg, 30, 1e-6), r3(session.bodyYawDeg));
+  check("hand that rotated with the rig stays at grab pose (no feedback)", held.turnRateDegPerSec === 0 && near(held.yawErrorDeg, 0, 1e-6), r3(held.yawErrorDeg));
+}
+
+// --- Idle body yaw eases toward head, does not snap ---
+{
+  const session = C.createBroomSession();
+  C.stepBroomSession(session, {
+    gripping: false, headYawDeg: 0, flightYawDeg: 0, dt: 0,
+  });
+  C.stepBroomSession(session, {
+    gripping: false, headYawDeg: 40, flightYawDeg: 0, dt: 0.05,
+  });
+  check("idle body yaw does not snap to a 40 deg glance", Math.abs(session.bodyYawDeg) < 20, r3(session.bodyYawDeg));
+}
+
+// --- Release coasts ---
+{
+  const grabGrip = dirFromYawPitch(0, 0, 0.55);
+  const session = grabAt(grabGrip);
+  const flying = evaluate(session, dirFromYawPitch(25, 15, 0.90), { triggerValue: 1 });
+  check("pre-release is flying (sanity)", flying.speedMps > 0 && flying.turnRateDegPerSec !== 0);
+  C.stepBroomSession(session, {
+    gripping: false, headYawDeg: 0, flightYawDeg: 0, dt,
+  });
   const released = C.evaluateBroomControl({
-    pivot, grip: { x: 0, y: 0.8, z: -0.9 }, headingDeg: 0, headHeightM: 1.65, triggerValue: 1, gripping: false,
+    pivot, grip: dirFromYawPitch(25, 15, 0.90), session, triggerValue: 1, gripping: false,
   });
   check("released grip -> coast (all targets 0, no boost)", released.speedMps === 0 && released.turnRateDegPerSec === 0 && released.pitchDeg === 0 && released.dir === null);
-  const noGrip = C.evaluateBroomControl({
-    pivot, grip: null, headingDeg: 0, headHeightM: 1.65, triggerValue: 0, gripping: true,
-  });
-  check("null grip -> coast", noGrip.speedMps === 0 && noGrip.turnRateDegPerSec === 0 && noGrip.pitchDeg === 0);
-  // Coast model: easing speed toward the 0 target (game.ts smoothing
-  // shape) decays to hover instead of stopping dead.
+  check("release clears the stored neutral", session.hasNeutral === false && session.gripping === false);
   let speed = 14;
-  const dt = 1 / 72;
   for (let i = 0; i < 72 * 3; i++) {
     const f = 1 - Math.exp(-2.5 * dt);
     speed += (0 - speed) * f;
@@ -175,39 +260,51 @@ function evaluate(grip, headingDeg = 0, extra = {}) {
   check("coast eases toward hover over ~3 s", speed > 0.001 && speed < 0.05, r3(speed));
 }
 
-// --- Broom placement along pivot->grip ---
+// --- Re-grabbing resets the neutral pose ---
+{
+  const first = dirFromYawPitch(0, 0, 0.50);
+  const second = dirFromYawPitch(20, 10, 0.70);
+  const session = grabAt(first);
+  const moved = evaluate(session, second);
+  check("after moving from first grab, inputs are nonzero", moved.speedMps > 0 && moved.turnRateDegPerSec !== 0 && moved.pitchDeg !== 0);
+  C.stepBroomSession(session, {
+    gripping: false, headYawDeg: 0, flightYawDeg: 0, dt,
+  });
+  C.stepBroomSession(session, {
+    gripping: true, headYawDeg: 0, flightYawDeg: 0, dt,
+  });
+  const regrab = evaluate(session, second);
+  check("re-grab at the new pose -> zero velocity", regrab.speedMps === 0 && regrab.turnRateDegPerSec === 0 && regrab.pitchDeg === 0);
+  check("re-grab stores the new reach as neutral", near(session.neutralReachM, 0.70, 1e-9), r3(session.neutralReachM));
+}
+
+// --- Broom placement along pivot->grip (visual, independent of grab) ---
 {
   const grip = { x: 0.25, y: 1.0, z: -0.55 };
   const { center, dir } = C.broomPlacement(pivot, grip, { x: 0, y: 0, z: -1 });
   const len = Math.hypot(grip.x - pivot.x, grip.y - pivot.y, grip.z - pivot.z);
   check("placement dir is pivot->grip direction", near(dir.x, (grip.x - pivot.x) / len) && near(dir.z, (grip.z - pivot.z) / len));
-  // World of broom-local point L is center - dir*L; the grip must
-  // land exactly on the shaft at L = gripLocalZ.
   const gx = center.x - dir.x * cfg.gripLocalZ;
   const gy = center.y - dir.y * cfg.gripLocalZ;
   const gz = center.z - dir.z * cfg.gripLocalZ;
   check("shaft passes through grip point", near(gx, grip.x) && near(gy, grip.y) && near(gz, grip.z), JSON.stringify({ gx: r3(gx), gy: r3(gy), gz: r3(gz) }));
-  // Tip (local -0.75) is ahead of the grip along dir.
   const tipAhead = (center.x + dir.x * 0.75 - grip.x) * dir.x + (center.y + dir.y * 0.75 - grip.y) * dir.y + (center.z + dir.z * 0.75 - grip.z) * dir.z;
   check("broom extends forward past grip", tipAhead > 0, r3(tipAhead));
 }
 {
-  // Bristles (local +Z end ~1.39 incl. fan) stay behind the pivot
-  // across the whole reach band; binding (0.77) too.
   let okBristle = true, okBinding = true;
-  for (const reach of [cfg.minReachM, 0.45, 0.6, C.resolveMaxReachM(1.65)]) {
+  for (const reach of [0.35, 0.45, 0.6, 0.85]) {
     const grip = { x: 0, y: pivot.y, z: pivot.z - reach };
     const { center, dir } = C.broomPlacement(pivot, grip, { x: 0, y: 0, z: -1 });
     const pivotLocalZ = reach + cfg.gripLocalZ;
-    const bristleBehind = center.z - dir.z * 1.39 > pivot.z + 1e-9; // -Z is forward here
+    const bristleBehind = center.z - dir.z * 1.39 > pivot.z + 1e-9;
     if (!bristleBehind) okBristle = false;
     if (!(pivotLocalZ < 0.77)) okBinding = false;
   }
-  check("bristle end behind pivot across reach band", okBristle);
+  check("bristle end behind pivot across typical reach", okBristle);
   check("pivot stays on wooden shaft (binding behind pivot)", okBinding);
 }
 {
-  // No grip: neutral forward pose pinned at the pivot.
   const { center, dir } = C.broomPlacement(pivot, null, { x: 0, y: 0, z: -1 });
   check("no grip -> fallback forward direction", near(dir.x, 0) && near(dir.y, 0) && near(dir.z, -1));
   const cross = Math.abs((pivot.x - center.x) * dir.z - (pivot.z - center.z) * dir.x);
