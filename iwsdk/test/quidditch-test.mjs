@@ -1,7 +1,7 @@
 
 import * as F from "../src/flight.ts";
 import * as S from "../src/snitch-ai.ts";
-import { classifyHandGesture } from "../src/hand-gesture.ts";
+import { classifyHandGesture, createGestureDebouncer, GESTURE_HOLD_SEC } from "../src/hand-gesture.ts";
 let pass = 0, fail = 0;
 const check = (name, ok, detail = "") => { ok ? pass++ : fail++; console.log((ok ? "PASS " : "FAIL ") + name + (detail ? "  [" + detail + "]" : "")); };
 const r2 = v => Math.round(v * 1000) / 1000;
@@ -122,6 +122,34 @@ function makeHand(side, curl) {
 for (const side of ["left", "right"]) {
   check(side + " open hand -> open", classifyHandGesture(makeHand(side, "flat")).state === "open");
   check(side + " fist -> fist", classifyHandGesture(makeHand(side, "fist")).state === "fist");
+}
+
+// Fist/open must persist GESTURE_HOLD_SEC so a single-frame flicker
+// never grabs or drops the broom. unknown frames hold the previous
+// stable value (tracking glitch ≠ release). Combined with
+// nextGrabLatched this is the grab start/end for tracked hands;
+// controllers use squeeze as intentHeld with the same latch.
+{
+  const d = createGestureDebouncer();
+  const frame = 1 / 72;
+  check("debouncer starts unknown", d.value === "unknown");
+  let v = "unknown";
+  for (let i = 0; i < 4; i++) v = d.update("fist", frame); // ~55 ms < 100 ms
+  check("fist shorter than hold does not grab", v === "unknown");
+  v = d.update("fist", GESTURE_HOLD_SEC);
+  check("fist held for holdSec becomes stable fist", v === "fist");
+  v = d.update("unknown", frame);
+  check("unknown frame holds previous fist (no drop)", v === "fist");
+  v = d.update("open", frame);
+  check("open shorter than hold does not release", v === "fist");
+  v = d.update("open", GESTURE_HOLD_SEC);
+  check("open held for holdSec releases to open", v === "open");
+  // Latch: fist near handle starts a grab; opening the hand ends it
+  // even if the wrist has drifted off the shaft.
+  check("fist near handle starts grab", F.nextGrabLatched(false, true, true) === true);
+  check("fist far from handle does not start grab", F.nextGrabLatched(false, true, false) === false);
+  check("open hand ends grab even off the handle", F.nextGrabLatched(true, false, false) === false);
+  check("squeeze-held stays grabbed off the handle", F.nextGrabLatched(true, true, false) === true);
 }
 
 // --- Snitch AI ---
