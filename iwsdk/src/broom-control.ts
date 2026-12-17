@@ -17,6 +17,9 @@
 //   advanced by flight yaw so steering does not feed back and a
 //   look-around does not steer.
 // - The broom mesh is still drawn along pivot→grip (visual only).
+//   Pivot, grip and placement are rig-local so the hip stays pinned
+//   under the player while the origin translates and yaws. World-space
+//   smoothing of either point is what made the broom float away.
 //
 // SIGN CONVENTIONS (same as flight.ts):
 // - Yaw degrees are yawRightFromDir: atan2(dir.x, -dir.z), forward
@@ -35,13 +38,30 @@ export interface BroomControlConfig {
   // Backward shift of the pivot along body yaw (metres), so it sits
   // under the torso rather than under the face.
   pivotBackOffsetM: number;
-  // Low-pass time constants (seconds) for pivot and grip smoothing.
+  // Unused for the hip itself (the pivot is rigid in rig-local
+  // space). Kept so older call sites that still pass a tau compile.
   pivotSmoothTauSec: number;
+  // Extra exponential low-pass on the already One-Euro'd grip, in
+  // rig-local space (seconds). 0 skips the extra pass.
   gripSmoothTauSec: number;
+  // One Euro filter on the rig-local grip (Hz and speed coefficient).
+  // mincutoff is the baseline; beta raises the cutoff when the hand
+  // moves so intentional reaches are not lagged.
+  gripOneEuroMinCutoffHz: number;
+  gripOneEuroBeta: number;
+  gripOneEuroDCutoffHz: number;
+  // How long a missing squeeze/fist/joint sample may last before
+  // the grab actually ends. Covers one-frame tracking dropouts.
+  releaseHoldSec: number;
   // While idle, body yaw eases toward head yaw with this tau so a
   // glance does not yank the parked broom, but a real torso turn
   // eventually follows.
   bodyYawSmoothTauSec: number;
+  // Extra smoothing on the yaw/pitch *error* (seconds) before it
+  // is mapped to a rate, so tracking noise does not twitch the
+  // horizon even when it clears the deadzone.
+  yawInputSmoothTauSec: number;
+  pitchInputSmoothTauSec: number;
   // Broom-local Z of the grip point. Broom local axes: tip at -Z,
   // bristles at +Z (see broom.ts). The grip sits forward of centre
   // so the bristle binding stays behind the pivot at typical reach.
@@ -75,16 +95,22 @@ export interface BroomControlConfig {
 export const BROOM_CONTROL_CONFIG: BroomControlConfig = {
   pivotHeightRatio: 0.50,
   pivotBackOffsetM: 0.06,
-  pivotSmoothTauSec: 0.12,
-  gripSmoothTauSec: 0.07,
+  pivotSmoothTauSec: 0,
+  gripSmoothTauSec: 0.08,
+  gripOneEuroMinCutoffHz: 1.2,
+  gripOneEuroBeta: 0.03,
+  gripOneEuroDCutoffHz: 1.0,
+  releaseHoldSec: 0.18,
   bodyYawSmoothTauSec: 0.45,
+  yawInputSmoothTauSec: 0.12,
+  pitchInputSmoothTauSec: 0.12,
   gripLocalZ: -0.20,
   neutralGripReachM: 0.35,
-  reachDeadzoneM: 0.04,
+  reachDeadzoneM: 0.06,
   reachFullExtraM: 0.30,
-  yawDeadzoneDeg: 5,
+  yawDeadzoneDeg: 8,
   yawSaturateDeg: 40,
-  pitchDeadzoneDeg: 5,
+  pitchDeadzoneDeg: 8,
   pitchSaturateDeg: 35,
   maxSpeedMps: 14,
   maxTurnDegPerSec: 70,
@@ -111,6 +137,122 @@ export function smoothAngleDeg(
 }
 
 // Horizontal forward for a yawRight heading: 0 → -Z, +90 → +X.
+// Rig-local ↔ world. three.js Y-rotation: local (0,0,-1) is world
+// forward at yaw 0. Used so tests (and game.ts) can prove the hip
+// is computed in origin space, not mixed with world flight motion.
+export function worldToRigLocal(
+  world: Vec3Like, rigPos: Vec3Like, rigYawRad: number, out: Vec3Like = { x: 0, y: 0, z: 0 },
+): Vec3Like {
+  const dx = world.x - rigPos.x;
+  const dy = world.y - rigPos.y;
+  const dz = world.z - rigPos.z;
+  const c = Math.cos(rigYawRad);
+  const s = Math.sin(rigYawRad);
+  out.x = c * dx - s * dz;
+  out.y = dy;
+  out.z = s * dx + c * dz;
+  return out;
+}
+
+export function rigLocalToWorld(
+  local: Vec3Like, rigPos: Vec3Like, rigYawRad: number, out: Vec3Like = { x: 0, y: 0, z: 0 },
+): Vec3Like {
+  const c = Math.cos(rigYawRad);
+  const s = Math.sin(rigYawRad);
+  out.x = rigPos.x + c * local.x + s * local.z;
+  out.y = rigPos.y + local.y;
+  out.z = rigPos.z - s * local.x + c * local.z;
+  return out;
+}
+
+export function worldDirToRigLocal(
+  dir: Vec3Like, rigYawRad: number, out: Vec3Like = { x: 0, y: 0, z: 0 },
+): Vec3Like {
+  const c = Math.cos(rigYawRad);
+  const s = Math.sin(rigYawRad);
+  out.x = c * dir.x - s * dir.z;
+  out.y = dir.y;
+  out.z = s * dir.x + c * dir.z;
+  return out;
+}
+
+function oneEuroAlpha(dt: number, cutoffHz: number): number {
+  const tau = 1 / (2 * Math.PI * Math.max(1e-4, cutoffHz));
+  return 1 / (1 + tau / Math.max(dt, 1e-6));
+}
+
+export interface OneEuro3 {
+  x: Vec3Like;
+  dx: Vec3Like;
+  ready: boolean;
+}
+
+export function createOneEuro3(): OneEuro3 {
+  return { x: { x: 0, y: 0, z: 0 }, dx: { x: 0, y: 0, z: 0 }, ready: false };
+}
+
+export function resetOneEuro3(state: OneEuro3): void {
+  state.ready = false;
+  state.x.x = 0; state.x.y = 0; state.x.z = 0;
+  state.dx.x = 0; state.dx.y = 0; state.dx.z = 0;
+}
+
+// One Euro filter (Casiez et al.): low-pass whose cutoff rises with
+// speed, so jitter is killed while fast reaches stay responsive.
+// Frame-rate independent (uses dt).
+export function stepOneEuro3(
+  state: OneEuro3,
+  tx: number, ty: number, tz: number, dt: number,
+  minCutoffHz: number, beta: number, dCutoffHz: number,
+): Vec3Like {
+  if (!state.ready || !(dt > 0)) {
+    state.x.x = tx; state.x.y = ty; state.x.z = tz;
+    state.dx.x = 0; state.dx.y = 0; state.dx.z = 0;
+    state.ready = true;
+    return state.x;
+  }
+  const ad = oneEuroAlpha(dt, dCutoffHz);
+  const dx = (tx - state.x.x) / dt;
+  const dy = (ty - state.x.y) / dt;
+  const dz = (tz - state.x.z) / dt;
+  state.dx.x += (dx - state.dx.x) * ad;
+  state.dx.y += (dy - state.dx.y) * ad;
+  state.dx.z += (dz - state.dx.z) * ad;
+  const speed = Math.hypot(state.dx.x, state.dx.y, state.dx.z);
+  const a = oneEuroAlpha(dt, minCutoffHz + beta * speed);
+  state.x.x += (tx - state.x.x) * a;
+  state.x.y += (ty - state.x.y) * a;
+  state.x.z += (tz - state.x.z) * a;
+  return state.x;
+}
+
+// Hold the last good local grip across short tracking holes. sample
+// null = dropout this frame. After releaseHoldSec with no sample the
+// filter resets (caller should treat that as a real release).
+export function stepGripLocalHold(
+  euro: OneEuro3,
+  sample: Vec3Like | null,
+  dt: number,
+  lostSec: { v: number },
+  cfg: BroomControlConfig = BROOM_CONTROL_CONFIG,
+): Vec3Like | null {
+  if (sample) {
+    lostSec.v = 0;
+    stepOneEuro3(
+      euro, sample.x, sample.y, sample.z, dt,
+      cfg.gripOneEuroMinCutoffHz, cfg.gripOneEuroBeta, cfg.gripOneEuroDCutoffHz,
+    );
+    return euro.x;
+  }
+  if (!euro.ready) return null;
+  lostSec.v += Math.max(0, dt || 0);
+  if (lostSec.v > cfg.releaseHoldSec) {
+    resetOneEuro3(euro);
+    return null;
+  }
+  return euro.x;
+}
+
 export function yawRightToForward(yawDeg: number, out: Vec3Like = { x: 0, y: 0, z: 0 }): Vec3Like {
   const r = (isFinite(yawDeg) ? yawDeg : 0) * (Math.PI / 180);
   out.x = Math.sin(r);
@@ -216,6 +358,20 @@ export function gripPointFromHands(
   return out;
 }
 
+// Bit 0 = left, bit 1 = right. Frozen at grab so a second hand
+// joining (or one dropping for a frame) cannot jump the grip from
+// a wrist to the midpoint or the other wrist.
+export function gripMaskFromFlags(left: boolean, right: boolean): number {
+  return (left ? 1 : 0) | (right ? 2 : 0);
+}
+
+export function applyGripHandMask(
+  left: boolean, right: boolean, mask: number,
+): { left: boolean; right: boolean } {
+  if (!mask) return { left, right };
+  return { left: left && (mask & 1) !== 0, right: right && (mask & 2) !== 0 };
+}
+
 // Grab session: body yaw + the pivot→hand vector captured at grab.
 export interface BroomSession {
   gripping: boolean;
@@ -226,6 +382,15 @@ export interface BroomSession {
   hasNeutral: boolean;
   neutralBody: Vec3Like;
   neutralReachM: number;
+  releaseLostSec: number;
+  yawErrSmooth: number;
+  pitchErrSmooth: number;
+  errSmoothReady: boolean;
+  // Bitmask of hands that started this grab (bit 0 = left, bit 1 =
+  // right). Frozen until a real release so a second hand joining,
+  // or one dropping for a frame, does not jump the grip to a
+  // midpoint / the other wrist.
+  gripHandMask: number;
 }
 
 export function createBroomSession(): BroomSession {
@@ -238,6 +403,11 @@ export function createBroomSession(): BroomSession {
     hasNeutral: false,
     neutralBody: { x: 0, y: 0, z: 0 },
     neutralReachM: 0,
+    releaseLostSec: 0,
+    yawErrSmooth: 0,
+    pitchErrSmooth: 0,
+    errSmoothReady: false,
+    gripHandMask: 0,
   };
 }
 
@@ -252,6 +422,11 @@ export function resetBroomSession(session: BroomSession): void {
   session.neutralBody.y = 0;
   session.neutralBody.z = 0;
   session.neutralReachM = 0;
+  session.releaseLostSec = 0;
+  session.yawErrSmooth = 0;
+  session.pitchErrSmooth = 0;
+  session.errSmoothReady = false;
+  session.gripHandMask = 0;
 }
 
 export function captureNeutral(
@@ -264,6 +439,9 @@ export function captureNeutral(
   const reach = Math.hypot(ox, oy, oz);
   session.neutralReachM = isFinite(reach) ? reach : 0;
   session.hasNeutral = true;
+  session.yawErrSmooth = 0;
+  session.pitchErrSmooth = 0;
+  session.errSmoothReady = false;
 }
 
 // Advance body yaw. Head yaw is only followed while idle; while
@@ -292,16 +470,39 @@ export function stepBroomSession(
     session.bodyYawReady = true;
   }
 
-  if (wantGrip && !wasGripping) {
-    session.grabBodyYawDeg = session.bodyYawDeg;
-    session.grabFlightYawDeg = flightYaw;
-    session.gripping = true;
-    session.hasNeutral = false;
-  } else if (wantGrip) {
-    session.bodyYawDeg = wrapDeg(
-      session.grabBodyYawDeg + wrapDeg(flightYaw - session.grabFlightYawDeg),
-    );
-    session.gripping = true;
+  if (wantGrip) {
+    session.releaseLostSec = 0;
+    if (!wasGripping) {
+      session.grabBodyYawDeg = session.bodyYawDeg;
+      session.grabFlightYawDeg = flightYaw;
+      session.gripping = true;
+      session.hasNeutral = false;
+      session.errSmoothReady = false;
+    } else {
+      session.bodyYawDeg = wrapDeg(
+        session.grabBodyYawDeg + wrapDeg(flightYaw - session.grabFlightYawDeg),
+      );
+      session.gripping = true;
+    }
+  } else if (wasGripping || session.gripping) {
+    session.releaseLostSec += Math.max(0, dt || 0);
+    if (session.releaseLostSec < cfg.releaseHoldSec) {
+      // Dropout: keep the grab, keep following flight yaw, do not
+      // recapture the neutral pose.
+      session.bodyYawDeg = wrapDeg(
+        session.grabBodyYawDeg + wrapDeg(flightYaw - session.grabFlightYawDeg),
+      );
+      session.gripping = true;
+    } else {
+      session.bodyYawDeg = smoothAngleDeg(
+        session.bodyYawDeg, headYaw, dt, cfg.bodyYawSmoothTauSec,
+      );
+      session.gripping = false;
+      session.hasNeutral = false;
+      session.neutralReachM = 0;
+      session.gripHandMask = 0;
+      session.errSmoothReady = false;
+    }
   } else {
     session.bodyYawDeg = smoothAngleDeg(
       session.bodyYawDeg, headYaw, dt, cfg.bodyYawSmoothTauSec,
@@ -381,6 +582,7 @@ export interface BroomControlInput {
   session: BroomSession;
   triggerValue: number;
   gripping: boolean;
+  dt?: number;
 }
 
 export interface BroomControlResult {
@@ -440,14 +642,35 @@ export function evaluateBroomControl(
   );
   const yawNow = bodyYawOffsetDeg(body);
   const yawNeutral = bodyYawOffsetDeg(input.session.neutralBody);
-  const yawErr = wrapDeg(yawNow - yawNeutral);
-  r.yawErrorDeg = yawErr;
-  r.turnRateDegPerSec = turnRateFromYawError(yawErr, cfg);
-
+  const yawErrRaw = wrapDeg(yawNow - yawNeutral);
   const elevNow = elevationDeg(body);
   const elevNeutral = elevationDeg(input.session.neutralBody);
-  r.pitchDeg = pitchControlDeg(wrapDeg(elevNow - elevNeutral), cfg);
+  const pitchErrRaw = wrapDeg(elevNow - elevNeutral);
+
+  const smoothed = applyErrorSmoothing(
+    input.session, yawErrRaw, pitchErrRaw, input.dt ?? 0, cfg,
+  );
+  r.yawErrorDeg = smoothed.yaw;
+  r.turnRateDegPerSec = turnRateFromYawError(r.yawErrorDeg, cfg);
+  r.pitchDeg = pitchControlDeg(smoothed.pitch, cfg);
   return r;
+}
+
+// Smooth yaw/pitch errors with an explicit dt (72 vs 90 fps).
+// dt <= 0 snaps (keeps older call sites that omit dt bit-identical).
+export function applyErrorSmoothing(
+  session: BroomSession, yawErrRaw: number, pitchErrRaw: number, dt: number,
+  cfg: BroomControlConfig = BROOM_CONTROL_CONFIG,
+): { yaw: number; pitch: number } {
+  if (!session.errSmoothReady) {
+    session.yawErrSmooth = yawErrRaw;
+    session.pitchErrSmooth = pitchErrRaw;
+    session.errSmoothReady = true;
+  } else {
+    session.yawErrSmooth = smoothAngleDeg(session.yawErrSmooth, yawErrRaw, dt, cfg.yawInputSmoothTauSec);
+    session.pitchErrSmooth = smoothAngleDeg(session.pitchErrSmooth, pitchErrRaw, dt, cfg.pitchInputSmoothTauSec);
+  }
+  return { yaw: session.yawErrSmooth, pitch: session.pitchErrSmooth };
 }
 
 // Broom placement along the pivot->grip line: returns the shaft

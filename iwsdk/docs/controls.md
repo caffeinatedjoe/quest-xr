@@ -31,6 +31,31 @@ around jittered the shaft.
 **What was missing:** a clutch. Making a fist / squeezing should
 *arm* the broom at the current pose, and that pose should be zero.
 
+**Round 3 — grab-relative on Quest 2 (`1ff9809`).** The clutch
+landed, but two bugs survived playtest:
+
+1. **Float-away.** Pivot and grip were exponentially smoothed in
+   *world* space (`tau` 0.12 / 0.07 s). At 14 m/s that is ~1.7 m
+   of lag, so the hip trailed the player. The broom was a scene
+   child placed from that lagged world pivot, then the shaft
+   direction was lerped and re-anchored on the grip, so the mesh
+   missed the hip after the rig moved. A one-frame joint dropout
+   kept a *stale world wrist* while the origin flew, which parked
+   the broom in the room.
+2. **Twitch.** Squeeze/fist going false for a single frame cleared
+   `hasNeutral` and recaptured mid-flight. Yaw rate had no extra
+   smoothing of its own. Deadzones (4 cm / 5°) were inside Quest 2
+   hand-tracking noise.
+
+Fixed: every pose is rig-local; the broom is a child of the
+origin; the hip is never low-passed; grip uses One Euro + hold
+across holes; a `releaseHoldSec` window refuses to recapture;
+yaw/pitch errors are exp-smoothed with dt; deadzones widened.
+
+Smoothing was already `1 − exp(−dt/τ)` (not a fixed alpha) — the
+lag was the *space*, not the integrator. Re-grab still resets
+neutral, but only after a real release, not a dropout.
+
 ## Prior art
 
 Grab-relative / clutch-style / virtual-joystick-from-hand-offset
@@ -91,31 +116,38 @@ does not snap to head yaw; no camera roll; existing speed vignette.
 WebXR exposes head pose + hands/controllers only, so the body is
 estimated:
 
-1. **Body yaw.** While idle, a low-pass of horizontal head yaw
-   (tau `bodyYawSmoothTauSec`) so a glance does not yank the parked
-   broom. On grab it **freezes**, then it is advanced by
-   `Δ flightYaw` so a held left/right offset keeps turning you and
-   does not fight the rig. Looking around never steers.
-2. **Body pivot** (hip/crotch). Below the head at a fraction of
-   head height above the reference floor, shifted slightly
-   backward along *body* forward — not instantaneous head yaw.
-   `floorY` is the rig Y, so the pivot stays under the torso at
-   altitude.
-3. **Grip point.** The gripping hand/controller (wrist for tracked
-   hands, grip space for controllers), or the midpoint of both
-   when both grip. Grip **intent**: controller squeeze
-   (`InputComponent.Squeeze`) or tracked-hand fist (debounced in
-   `hand-gesture.ts`), latched via `nextGrabLatched` (initial grab
-   must start near the shaft; release is end of intent). Both
-   pivot and grip are low-pass smoothed so head bob / hand jitter
-   don't shake the broom.
+1. **Body yaw.** Stored **relative to the rig**. While idle, a
+   low-pass of horizontal head yaw vs the origin (tau
+   `bodyYawSmoothTauSec`) so a glance does not yank the parked
+   broom. On grab it **freezes in rig-local**; the origin's own
+   yaw already carries a held offset, so we do **not** add
+   `Δ flightYaw` on top (that was the world-space formulation).
+   Looking around never steers.
+2. **Body pivot** (hip/crotch), in **rig-local**. Below the head
+   at a fraction of head height above the origin floor (`floorY`
+   = 0), shifted slightly backward along *body* forward. **Not
+   smoothed** — a low-pass here is what lagged the hip in flight.
+   The same local hip is used every frame while the origin
+   translates and yaws, so the broom stays pinned.
+3. **Grip point**, in **rig-local**. The gripping
+   hand/controller (wrist for tracked hands, grip space for
+   controllers). The hand that started the grab is locked
+   (`gripHandMask`) so a second hand joining, or one dropping for
+   a frame, cannot jump the point to a midpoint. Intent:
+   controller squeeze (`InputComponent.Squeeze`) or tracked-hand
+   fist (debounced in `hand-gesture.ts`), latched via
+   `nextGrabLatched`. The local grip is One Euro filtered; a
+   missing sample holds the last good local point for
+   `releaseHoldSec` instead of feeding a stale world wrist.
 4. **Neutral pose.** Rising edge of the latch: store the current
    pivot→hand vector in the body frame. That pose is hover. A
-   re-grab records a new neutral.
-5. **Broom mesh** still renders along pivot→grip every frame: shaft
-   through the grip at broom-local Z `gripLocalZ`. No grip →
-   neutral forward pose pinned at the pivot (also the desktop
-   pose). Visual only — it does not drive speed.
+   real re-grab records a new neutral; a one-frame dropout does
+   **not**.
+5. **Broom mesh** is a **child of the XR origin**, placed along
+   pivot→grip in rig-local every frame: shaft through the grip at
+   broom-local Z `gripLocalZ`. No grip → neutral forward pose
+   pinned at the local hip (also the desktop pose). Visual only —
+   it does not drive speed.
 
 ## Formulas
 
@@ -128,17 +160,22 @@ right = +90°; pitch + = climb). `offset = grip − pivot`,
   `reachFullExtraM` (default 0.30 m, same as the old push-to-full).
   Pulling back to or inside the grab distance is hover. Trigger
   adds `trigger·boost`, clamped to `maxSpeedMps`.
-- **Yaw error** `wrap(bodyYaw(offset) − bodyYaw(neutral))`, **turn
-  rate**: 0 inside `yawDeadzoneDeg`, then linear to
-  `maxTurnDegPerSec` at `yawSaturateDeg`. Left and right of the
-  grab direction give opposite signs.
-- **Pitch:** `wrap(elev(offset) − elev(neutral))`; 0 inside
+- **Yaw error** `wrap(bodyYaw(offset) − bodyYaw(neutral))`, then
+  exp-smoothed with `yawInputSmoothTauSec` (`1 − exp(−dt/τ)`, same
+  result at 72 and 90 Hz). **Turn rate**: 0 inside
+  `yawDeadzoneDeg`, then linear to `maxTurnDegPerSec` at
+  `yawSaturateDeg`. Left and right of the grab direction give
+  opposite signs.
+- **Pitch:** `wrap(elev(offset) − elev(neutral))`, similarly
+  smoothed with `pitchInputSmoothTauSec`; 0 inside
   `pitchDeadzoneDeg`, clamped to ±`pitchSaturateDeg`. Raising the
   hand (or pitching the shaft up) climbs. `flight.ts` `climbRate`
-  then applies its matching ±5° deadzone for vertical velocity
+  then applies its own ±5° deadzone for vertical velocity
   (`vy = speed·tan(effectivePitch)`).
-- **Release** (no grip): all targets 0; existing output smoothing
-  (`SPEED_SMOOTHNESS`/`TURN_SMOOTHNESS`) coasts to hover.
+- **Release** (no grip for longer than `releaseHoldSec`): all
+  targets 0; existing output smoothing
+  (`SPEED_SMOOTHNESS`/`TURN_SMOOTHNESS`) coasts to hover. A
+  shorter hole keeps the grab and the last local grip.
 - **Desktop** (non-XR): unchanged WASD/mouse throttle and pitch;
   the broom rests at the pivot tilted by mouse pitch.
 
@@ -154,12 +191,15 @@ the previous stable value, so a single-frame flicker never grabs
 or drops the broom.
 
 Controllers: `InputComponent.Squeeze` pressed is intent; release
-ends it. No debounce — the physical button is clean.
+ends it. A one-frame false squeeze is absorbed by
+`releaseHoldSec` (0.18 s) so it cannot recapture the neutral pose
+or spike yaw.
 
 Latch (`nextGrabLatched` in `flight.ts`): the *first* grab also
 requires the source within 0.4 m of the shaft, so a fist across
 the room does nothing. Once held, drifting off the handle (pushing
-the stick) does **not** release; only ending intent does.
+the stick) does **not** release; only ending intent for longer
+than `releaseHoldSec` does.
 
 ## Tunables (`BROOM_CONTROL_CONFIG` in `src/broom-control.ts`)
 
@@ -167,27 +207,32 @@ the stick) does **not** release; only ending intent does.
 | --- | --- | --- |
 | `pivotHeightRatio` | 0.50 | Pivot height / head height above floor |
 | `pivotBackOffsetM` | 0.06 m | Pivot shift backward along body yaw |
-| `pivotSmoothTauSec` | 0.12 s | Pivot low-pass |
-| `gripSmoothTauSec` | 0.07 s | Grip low-pass |
+| `pivotSmoothTauSec` | 0 s | Unused (hip is rigid in rig-local) |
+| `gripOneEuroMinCutoffHz` | 1.2 Hz | One Euro baseline on local grip |
+| `gripOneEuroBeta` | 0.03 | One Euro speed coefficient |
+| `gripOneEuroDCutoffHz` | 1.0 Hz | One Euro derivative cutoff |
+| `gripSmoothTauSec` | 0.08 s | Extra local exp low-pass after One Euro |
+| `releaseHoldSec` | 0.18 s | Dropout window before a real release |
 | `bodyYawSmoothTauSec` | 0.45 s | Idle body-yaw follow of the head |
+| `yawInputSmoothTauSec` | 0.12 s | Yaw-error exp smoothing |
+| `pitchInputSmoothTauSec` | 0.12 s | Pitch-error exp smoothing |
 | `gripLocalZ` | −0.20 m | Grip point on broom local axis (tip −Z) |
 | `neutralGripReachM` | 0.35 m | Parked synthetic grip ahead of pivot |
-| `reachDeadzoneM` | 0.04 m | Extra reach that still counts as hover |
+| `reachDeadzoneM` | 0.06 m | Extra reach that still counts as hover |
 | `reachFullExtraM` | 0.30 m | Extra reach at full 14 m/s |
-| `yawDeadzoneDeg` / `yawSaturateDeg` | 5° / 40° | Turn mapping (matches `flight.ts`) |
-| `pitchDeadzoneDeg` / `pitchSaturateDeg` | 5° / 35° | Pitch mapping (matches `flight.ts`) |
+| `yawDeadzoneDeg` / `yawSaturateDeg` | 8° / 40° | Turn mapping (Quest 2 hand noise) |
+| `pitchDeadzoneDeg` / `pitchSaturateDeg` | 8° / 35° | Pitch mapping |
 | `maxSpeedMps` / `maxTurnDegPerSec` | 14 / 70 | Caps (match `flight.ts`) |
 | `triggerBoostMaxMps` | 4 | Controller trigger boost on top of extra-reach speed |
 
-In `game.ts` the shaft direction gets one more short smoothing
-(τ≈0.09 s) so grab/release swing instead of snap; the centre stays
-anchored on the smoothed grip/pivot.
+The broom is parented to the XR origin and placed from the unsmoothed
+local hip, so it cannot trail the player. Hand jitter is killed by
+One Euro + the yaw/pitch taus above, not by dragging the hip.
 
 Tune on Quest 2 playtest (Joe): widen `reachDeadzoneM` if a still
 hand creeps forward, lower `reachFullExtraM` if full speed needs
-too much arm, widen `yawDeadzoneDeg` if the horizon feels twitchy,
-raise `bodyYawSmoothTauSec` if looking around still tugs the
-parked broom.
+too much arm, raise `yawInputSmoothTauSec` if the horizon still
+twitches, raise `releaseHoldSec` if dropouts still recapture.
 
 If you grab with the arm already at full extension you cannot add
 more reach — tuck and re-grab; the new pose is the new hover.

@@ -12,8 +12,11 @@ const near = (a, b, eps = 1e-6) => Math.abs(a - b) <= eps;
 // --- Config sanity ---
 check("config pivot ratio 0.50", cfg.pivotHeightRatio === 0.50);
 check("config caps match flight (14 m/s, 70 deg/s, boost 4)", cfg.maxSpeedMps === 14 && cfg.maxTurnDegPerSec === 70 && cfg.triggerBoostMaxMps === 4);
-check("config grab-relative extras (deadzone 4 cm, full 30 cm)", cfg.reachDeadzoneM === 0.04 && cfg.reachFullExtraM === 0.30);
-check("config yaw/pitch deadzones match flight.ts", cfg.yawDeadzoneDeg === 5 && cfg.pitchDeadzoneDeg === 5);
+check("config grab-relative extras (deadzone 6 cm, full 30 cm)", cfg.reachDeadzoneM === 0.06 && cfg.reachFullExtraM === 0.30);
+check("config yaw/pitch deadzones widened for Quest 2 hand noise", cfg.yawDeadzoneDeg === 8 && cfg.pitchDeadzoneDeg === 8);
+check("config pivot unsmoothed in local space", cfg.pivotSmoothTauSec === 0);
+check("config release hold covers ~13 frames at 72 Hz", cfg.releaseHoldSec === 0.18);
+check("config One Euro + yaw/pitch input tau", cfg.gripOneEuroMinCutoffHz === 1.2 && cfg.yawInputSmoothTauSec === 0.12 && cfg.pitchInputSmoothTauSec === 0.12);
 
 // --- Pivot height from head height; back-offset along BODY forward ---
 {
@@ -97,6 +100,16 @@ function evaluate(session, grip, extra = {}) {
   return C.evaluateBroomControl({
     pivot, grip, session, triggerValue: 0, gripping: grip != null, ...extra,
   });
+}
+
+function holdRelease(session, headYawDeg = 0, flightYawDeg = 0) {
+  const step = 1 / 72;
+  const n = Math.ceil(cfg.releaseHoldSec / step) + 2;
+  for (let i = 0; i < n; i++) {
+    C.stepBroomSession(session, {
+      gripping: false, headYawDeg, flightYawDeg, dt: step,
+    });
+  }
 }
 
 function dirFromYawPitch(yawDeg, pitchDeg = 0, len = 0.6) {
@@ -244,9 +257,7 @@ function dirFromYawPitch(yawDeg, pitchDeg = 0, len = 0.6) {
   const session = grabAt(grabGrip);
   const flying = evaluate(session, dirFromYawPitch(25, 15, 0.90), { triggerValue: 1 });
   check("pre-release is flying (sanity)", flying.speedMps > 0 && flying.turnRateDegPerSec !== 0);
-  C.stepBroomSession(session, {
-    gripping: false, headYawDeg: 0, flightYawDeg: 0, dt,
-  });
+  holdRelease(session);
   const released = C.evaluateBroomControl({
     pivot, grip: dirFromYawPitch(25, 15, 0.90), session, triggerValue: 1, gripping: false,
   });
@@ -267,9 +278,7 @@ function dirFromYawPitch(yawDeg, pitchDeg = 0, len = 0.6) {
   const session = grabAt(first);
   const moved = evaluate(session, second);
   check("after moving from first grab, inputs are nonzero", moved.speedMps > 0 && moved.turnRateDegPerSec !== 0 && moved.pitchDeg !== 0);
-  C.stepBroomSession(session, {
-    gripping: false, headYawDeg: 0, flightYawDeg: 0, dt,
-  });
+  holdRelease(session);
   C.stepBroomSession(session, {
     gripping: true, headYawDeg: 0, flightYawDeg: 0, dt,
   });
@@ -311,6 +320,123 @@ function dirFromYawPitch(yawDeg, pitchDeg = 0, len = 0.6) {
   check("no grip -> shaft line passes through pivot", cross < 1e-9, r3(center.x) + "," + r3(center.z));
   const zero = C.broomPlacement(pivot, null, { x: 0, y: 0, z: 0 });
   check("zero fallback -> -Z default", near(zero.dir.z, -1));
+}
+
+// --- Rig-local pivot stays under the head while the origin flies ---
+{
+  const headLocal = { x: 0.02, y: 1.65, z: 0.01 };
+  const bodyFwd = { x: 0, y: 0, z: -1 };
+  const p0 = C.computePivot(headLocal, bodyFwd, 0);
+  const rigPos = { x: 0, y: 0, z: 0 };
+  let rigYaw = 0;
+  const vel = 14; // m/s, top speed
+  const yawRate = 70 * Math.PI / 180; // rad/s, max turn
+  const step = 1 / 72;
+  let maxLocalErr = 0;
+  let maxUnderHead = 0;
+  for (let i = 0; i < 72 * 4; i++) {
+    rigPos.x += Math.sin(rigYaw) * vel * step;
+    rigPos.z -= Math.cos(rigYaw) * vel * step;
+    rigPos.y += 2 * step; // climbing
+    rigYaw += yawRate * step;
+    const pLocal = C.computePivot(headLocal, bodyFwd, 0);
+    maxLocalErr = Math.max(
+      maxLocalErr,
+      Math.hypot(pLocal.x - p0.x, pLocal.y - p0.y, pLocal.z - p0.z),
+    );
+    const headWorld = C.rigLocalToWorld(headLocal, rigPos, rigYaw);
+    const pivotWorld = C.rigLocalToWorld(pLocal, rigPos, rigYaw);
+    const pivotBack = C.worldToRigLocal(pivotWorld, rigPos, rigYaw);
+    maxUnderHead = Math.max(
+      maxUnderHead,
+      Math.hypot(pivotBack.x - p0.x, pivotBack.y - p0.y, pivotBack.z - p0.z),
+    );
+    const horiz = Math.hypot(pivotWorld.x - headWorld.x, pivotWorld.z - headWorld.z);
+    if (horiz > 0.08) maxUnderHead = 1;
+  }
+  check("pivot in rig-local is unchanged across 4 s of 14 m/s + yaw", maxLocalErr < 1e-9, maxLocalErr);
+  check("world pivot maps back to the same local hip", maxUnderHead < 1e-9, maxUnderHead);
+  const round = C.worldToRigLocal(
+    C.rigLocalToWorld({ x: 0.3, y: 1.1, z: -0.4 }, { x: 10, y: 5, z: -8 }, 1.2),
+    { x: 10, y: 5, z: -8 }, 1.2,
+  );
+  check("rig-local ↔ world round-trip", near(round.x, 0.3, 1e-9) && near(round.y, 1.1, 1e-9) && near(round.z, -0.4, 1e-9), JSON.stringify(round));
+}
+
+// --- Smoothing is the same at 72 Hz and 90 Hz ---
+{
+  const tau = 0.12;
+  const seconds = 0.5;
+  const target = 1;
+  const run = (hz) => {
+    const s = { x: 0, y: 0, z: 0 };
+    const d = 1 / hz;
+    const n = Math.round(seconds / d);
+    for (let i = 0; i < n; i++) C.smoothVec3Into(s, target, 0, 0, d, tau);
+    return s.x;
+  };
+  const a = run(72);
+  const b = run(90);
+  check("vec3 exp smoothing matches at 72 and 90 fps", near(a, b, 0.02), `72=${r3(a)} 90=${r3(b)}`);
+  const analytic = 1 - Math.exp(-seconds / tau);
+  check("72 fps smoothing matches the continuous exp", near(a, analytic, 0.02), r3(a) + " vs " + r3(analytic));
+
+  const runErr = (hz) => {
+    const session = C.createBroomSession();
+    C.applyErrorSmoothing(session, 0, 0, 0);
+    const d = 1 / hz;
+    const n = Math.round(seconds / d);
+    let last = 0;
+    for (let i = 0; i < n; i++) {
+      last = C.applyErrorSmoothing(session, 25, 20, d).yaw;
+    }
+    return last;
+  };
+  const e72 = runErr(72);
+  const e90 = runErr(90);
+  const eAnalytic = 25 * (1 - Math.exp(-seconds / cfg.yawInputSmoothTauSec));
+  check("yaw error smoothing matches at 72 and 90 fps", near(e72, e90, 0.35), `72=${r3(e72)} 90=${r3(e90)}`);
+  check("yaw error smoothing matches continuous exp", near(e72, eAnalytic, 0.4), r3(e72) + " vs " + r3(eAnalytic));
+}
+
+// --- One-frame grip dropout does not recapture or spike yaw ---
+{
+  const grabGrip = dirFromYawPitch(0, 0, 0.55);
+  const session = grabAt(grabGrip);
+  const flyingGrip = dirFromYawPitch(25, 0, 0.85);
+  const flying = evaluate(session, flyingGrip);
+  check("dropout setup is turning", flying.turnRateDegPerSec > 0);
+  const reachBefore = session.neutralReachM;
+  C.stepBroomSession(session, {
+    gripping: false, headYawDeg: 0, flightYawDeg: 0, dt,
+  });
+  check("one-frame dropout keeps the grab", session.gripping === true && session.hasNeutral === true);
+  check("one-frame dropout does not recapture neutral", near(session.neutralReachM, reachBefore, 1e-12));
+  const jumped = dirFromYawPitch(80, 0, 0.85);
+  const after = evaluate(session, jumped, { dt });
+  check("one-frame grip jump does not spike yaw to saturation", Math.abs(after.turnRateDegPerSec) < cfg.maxTurnDegPerSec, r3(after.turnRateDegPerSec));
+  check("one-frame grip jump does not snap yaw error to the jump", Math.abs(after.yawErrorDeg) < Math.abs(C.wrapDeg(80)) - 1, r3(after.yawErrorDeg));
+  // Held last-good local grip (One Euro hold).
+  const euro = C.createOneEuro3();
+  const lost = { v: 0 };
+  const a = C.stepGripLocalHold(euro, { x: 0.2, y: 1, z: -0.5 }, dt, lost);
+  const held = C.stepGripLocalHold(euro, null, dt, lost);
+  check("One Euro hold returns last local grip on a hole", held && near(held.x, a.x) && near(held.z, a.z));
+  const jumpedGrip = { x: 0.2 + 0.6, y: 1, z: -0.5 };
+  const filtered = C.stepGripLocalHold(euro, jumpedGrip, dt, lost);
+  const jumpDist = Math.hypot(filtered.x - a.x, filtered.y - a.y, filtered.z - a.z);
+  check("One Euro does not teleport a 60 cm grip jump in one frame", jumpDist < 0.35, r3(jumpDist));
+}
+
+// --- Grip hand mask: second hand joining cannot jump to the midpoint ---
+{
+  const L = { x: -0.4, y: 1, z: -0.3 }, R = { x: 0.4, y: 1, z: -0.3 };
+  const mask = C.gripMaskFromFlags(true, false);
+  check("grip mask from left-only is bit 0", mask === 1);
+  const locked = C.applyGripHandMask(true, true, mask);
+  check("mask ignores a late right hand", locked.left === true && locked.right === false);
+  const mid = C.gripPointFromHands(L, R, locked.left, locked.right);
+  check("masked both-hands still uses the original wrist", near(mid.x, -0.4));
 }
 
 console.log("passed " + pass + ", failed " + fail);

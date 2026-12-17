@@ -190,8 +190,9 @@ export async function run({ page }) {
   if (!grabbed) return [{ mode, seed, error: 'never grabbed', cal }];
 
   // Grab-relative virtual joystick: the pose at grab is hover.
-  // Extra −Z reach is throttle; ±X is yaw; ±Y is pitch. Orientation
-  // is unused (kept only so the emulator has a valid pose).
+  // Extra −Z reach is throttle (must exceed reachDeadzoneM, 6 cm);
+  // ±X is yaw; ±Y is pitch. Poses are XR tracking-space / origin-local
+  // (the game converts them to rig-local). Orientation is unused.
   const grabX = isHand ? 0.12 : 0.1;
   const grabY = 0.95;
   const idleOrient = isHand ? handOrient([0, 0, -1]) : { x: 0, y: 0, z: 0, w: 1 };
@@ -301,7 +302,7 @@ export async function run({ page }) {
     const elev = Math.atan2(ty - tipWorld.y, Math.max(horiz, 0.001)) * 180 / Math.PI;
     const dPitch = clamp(elev * (dHead < 6 ? 1.9 : 1.4), -38, 38);
     const hardTurn = Math.abs(diff) > 70;
-    const pushDist = hardTurn ? 0.24 : 0.34;
+    const pushDist = hardTurn ? 0.26 : 0.36;
     const local = stickLocal(dYaw, dPitch, pushDist, cal.yawSign || cal.yawFlip || 1, cal.pitchSign || cal.pitchFlip || 1);
     prevGrip = local;
     const now = Date.now();

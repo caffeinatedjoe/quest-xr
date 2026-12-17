@@ -112,15 +112,38 @@ async function main() {
   await sleep(2000);
   results.samples.push(await sample('xr-start', entity));
 
-  // Fixed flying path: grip at the broom handle, squeeze, push forward.
-  await cli(['xr', 'set-transform', '--input-json', JSON.stringify({ device: 'controller-right', position: { x: 0.1, y: 0.95, z: -0.5 } })]);
-  await cli(['xr', 'set-gamepad-state', '--input-json', JSON.stringify({ device: 'controller-right', buttons: [{ index: 1, value: 1, touched: true }] })]);
-  await sleep(2000);
-  await cli(['xr', 'set-transform', '--input-json', JSON.stringify({ device: 'controller-right', position: { x: 0.1, y: 0.95, z: -0.85 } })]);
-  await sleep(3000);
+  // Grab-relative: the pose at squeeze is hover, so we must actually
+  // latch (near the shaft) THEN push extra −Z past reachDeadzoneM or
+  // the 'flying-full-speed' sample is just another parked frame.
+  async function gs() {
+    if (entity == null) return {};
+    const r = await cli(['ecs', 'query', '--input-json', JSON.stringify({ entityIndex: entity, components: ['GameState'] })]);
+    return r?.data?.result?.components?.[0]?.values ?? {};
+  }
+  const grabZs = [-0.5, -0.35, -0.65, -0.2, -0.8];
+  let grabbed = false;
+  for (const z of grabZs) {
+    await cli(['xr', 'set-transform', '--input-json', JSON.stringify({ device: 'controller-right', position: { x: 0.1, y: 0.95, z } })]);
+    await cli(['xr', 'set-gamepad-state', '--input-json', JSON.stringify({ device: 'controller-right', buttons: [{ index: 1, value: 1, touched: true }] })]);
+    await sleep(900);
+    const st = await gs();
+    if (st.grabbed) { grabbed = true; break; }
+  }
+  if (!grabbed) console.log('perf: WARN never latched a grab (latch/path broken?)');
+  // Extra ~0.35 m of reach → saturates at 14 m/s (deadzone 6 cm, full 30 cm).
+  await cli(['xr', 'set-transform', '--input-json', JSON.stringify({ device: 'controller-right', position: { x: 0.1, y: 0.95, z: -0.95 } })]);
+  let flyingState = {};
+  for (let i = 0; i < 16; i++) {
+    await sleep(250);
+    flyingState = await gs();
+    if ((flyingState.speed ?? 0) > 2 && flyingState.grabbed) break;
+  }
   const flying = await sample('flying-full-speed', entity);
+  flying.speed = flying.speed ?? flyingState.speed ?? null;
+  flying.grabbed = flying.grabbed ?? flyingState.grabbed ?? null;
   results.samples.push(flying);
   if (!flying.grabbed) console.log('perf: WARN flying sample was not grabbed (path broken?)');
+  else if (!(flying.speed > 1)) console.log('perf: WARN flying sample had speed ' + flying.speed + ' (stick never left hover)');
 
   await cli(['xr', 'set-gamepad-state', '--input-json', JSON.stringify({ device: 'controller-right', buttons: [{ index: 1, value: 0, touched: false }] })]).catch(() => {});
 
