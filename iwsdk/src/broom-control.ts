@@ -310,16 +310,16 @@ export function yawRigAroundHead(
   return yaw1;
 }
 
-// Object3D.lookAt aims the object's -Z at the target. The broom tip
-// is local -Z, so the look-at point is centre + dir (dir = pivot→grip
-// = toward the tip). Looking at centre − dir pointed the bristles
-// forward and the tip at the hip.
+// Object3D.lookAt (NOT Camera/Light) aims local +Z at the target.
+// The broom tip is local -Z and bristles are +Z, so to put the tip
+// along +dir (pivot→grip) the look-at point is centre − dir. Looking
+// at centre + dir pointed the bristles forward and the tip at the hip.
 export function broomTipLookAt(
   center: Vec3Like, dir: Vec3Like, out: Vec3Like = { x: 0, y: 0, z: 0 },
 ): Vec3Like {
-  out.x = center.x + dir.x;
-  out.y = center.y + dir.y;
-  out.z = center.z + dir.z;
+  out.x = center.x - dir.x;
+  out.y = center.y - dir.y;
+  out.z = center.z - dir.z;
   return out;
 }
 

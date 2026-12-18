@@ -710,9 +710,8 @@ export class QuidditchSystem extends createSystem({}) {
     this.broom.position.copy(this.tmpC);
     this.dummy.position.copy(this.tmpC);
     this.dummy.up.set(0, 1, 0);
-    // Object3D.lookAt aims local -Z at the target; broom tip is -Z,
-    // so look at centre + dir (pivot→grip). centre − dir pointed
-    // the bristles forward and the tip at the hip.
+    // dummy is a plain Object3D: lookAt aims local +Z at the target.
+    // Broom tip is local -Z, so look at centre − dir (pivot→grip).
     broomTipLookAt(this.tmpC, this.tmpDir, this.tmpB);
     this.dummy.lookAt(this.tmpB);
     this.broom.quaternion.copy(this.dummy.quaternion);
@@ -815,6 +814,9 @@ export class QuidditchSystem extends createSystem({}) {
     }
     this.wasPresenting = presenting;
 
+    // Rig-only forward this frame, from origin yaw. Rebuilt every
+    // update so last frame's composed (rig+body) heading cannot
+    // accumulate into this.plainFwd.
     const yaw = this.rig.rotation.y;
     this.plainFwd.x = -Math.sin(yaw);
     this.plainFwd.z = -Math.cos(yaw);
@@ -1006,8 +1008,13 @@ export class QuidditchSystem extends createSystem({}) {
     if (!this.viewMode) {
       // Fly along the headset-tied heading (rig yaw + body yaw), not
       // a stale origin -Z. A user who has physically turned around
-      // therefore flies the way they face.
+      // therefore flies the way they face. Re-read origin yaw here
+      // (do not compose from a possibly already-written plainFwd).
       if (presenting) {
+        const ry = this.rig.rotation.y;
+        this.plainFwd.x = -Math.sin(ry);
+        this.plainFwd.z = -Math.cos(ry);
+        this.plainFwd.y = 0;
         yawRightToForward(
           flightHeadingDeg(yawRightFromDir(this.plainFwd), this.broomSession.bodyYawDeg),
           this.plainFwd,

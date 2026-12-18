@@ -1,7 +1,9 @@
 // broom-control-test.mjs — grab-relative (virtual joystick) broom math.
-// Pure Node tests for src/broom-control.ts (no three.js), wired into
-// `npm test`. Run: node --experimental-strip-types test/broom-control-test.mjs
+// broom-control.ts itself has no three.js import. This file imports
+// three only to prove Object3D.lookAt aims +Z (the broom-tip bug).
+// Run: node --experimental-strip-types test/broom-control-test.mjs
 import * as C from "../src/broom-control.ts";
+import { Object3D, Vector3 } from "three";
 
 let pass = 0, fail = 0;
 const check = (name, ok, detail = "") => { ok ? pass++ : fail++; console.log((ok ? "PASS " : "FAIL ") + name + (detail ? "  [" + detail + "]" : "")); };
@@ -583,17 +585,38 @@ function physicalFrontGrip(headYawDeg, reach) {
   check("speedFromExtraReach itself never goes negative", C.speedFromExtraReach(-10, 1) >= 0 && C.speedFromExtraReach(0, -5) >= 0);
 }
 
-// --- Broom look-at points the tip along pivot→grip (not the bristles) ---
+// --- Broom look-at: Object3D +Z at target, so target is centre − dir
+// for the tip (local -Z) to lead along pivot→grip ---
 {
   const grip = { x: 0, y: 1.0, z: -0.55 };
   const { center, dir } = C.broomPlacement(pivot, grip, { x: 0, y: 0, z: -1 });
   const target = C.broomTipLookAt(center, dir);
   const toTarget = { x: target.x - center.x, y: target.y - center.y, z: target.z - center.z };
   const dot = toTarget.x * dir.x + toTarget.y * dir.y + toTarget.z * dir.z;
-  check("look-at target is along +dir (tip forward)", dot > 0.99, r3(dot));
-  const backward = { x: center.x - dir.x, y: center.y - dir.y, z: center.z - dir.z };
-  const backDot = (backward.x - center.x) * dir.x + (backward.z - center.z) * dir.z;
-  check("the old centre-dir look-at would have been backward", backDot < 0);
+  check("look-at target is along -dir (Object3D +Z aims backward)", dot < -0.99, r3(dot));
+  const inverted = { x: center.x + dir.x, y: center.y + dir.y, z: center.z + dir.z };
+  const invDot = (inverted.x - center.x) * dir.x + (inverted.y - center.y) * dir.y + (inverted.z - center.z) * dir.z;
+  check("centre+dir look-at would aim bristles forward (the +Z bug)", invDot > 0.99);
+
+  // Direct Three.js proof: dummy is a plain Object3D (not Camera).
+  const dummy = new Object3D();
+  dummy.position.set(center.x, center.y, center.z);
+  dummy.up.set(0, 1, 0);
+  dummy.lookAt(target.x, target.y, target.z);
+  const tip = new Vector3(0, 0, -1).applyQuaternion(dummy.quaternion);
+  const bristles = new Vector3(0, 0, 1).applyQuaternion(dummy.quaternion);
+  check("Object3D.lookAt + broomTipLookAt sends local -Z (tip) along +dir",
+    near(tip.x, dir.x, 1e-6) && near(tip.y, dir.y, 1e-6) && near(tip.z, dir.z, 1e-6),
+    JSON.stringify({ tip: { x: r3(tip.x), y: r3(tip.y), z: r3(tip.z) }, dir: { x: r3(dir.x), y: r3(dir.y), z: r3(dir.z) } }));
+  check("bristles (+Z) point opposite dir (behind the rider)",
+    near(bristles.x, -dir.x, 1e-6) && near(bristles.z, -dir.z, 1e-6));
+
+  dummy.position.set(0, 0, 0);
+  dummy.lookAt(0, 0, -1);
+  const plusZ = new Vector3(0, 0, 1).applyQuaternion(dummy.quaternion);
+  check("plain Object3D.lookAt aims local +Z at the target (not -Z)",
+    near(plusZ.x, 0, 1e-6) && near(plusZ.z, -1, 1e-6),
+    JSON.stringify({ x: r3(plusZ.x), z: r3(plusZ.z) }));
 }
 
 console.log("passed " + pass + ", failed " + fail);

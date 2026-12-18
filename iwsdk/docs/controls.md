@@ -71,19 +71,21 @@ survived playtest:
    its tracking-space `(0, 0)`. After the user walked a metre in
    the room, that pivot was a metre from their head, so a turn
    swung them sideways/backwards in an arc.
-3. **Broom tip vs bristles.** `Object3D.lookAt` aims local −Z at
-   the target; the broom tip *is* local −Z. Looking at
-   `centre − dir` pointed the bristles forward and the tip at
-   the hip, so the visual shaft disagreed with the control
-   vector.
+3. **Broom tip vs bristles.** `Object3D.lookAt` (not Camera/Light)
+   aims local **+Z** at the target. The broom tip is local −Z
+   and the bristles are +Z, so looking at `centre + dir` pointed
+   the bristles forward and the tip at the hip. The look-at
+   target is `centre − dir` so the tip leads along pivot→grip.
 
 Fixed: the control frame is **headset-tied** (body yaw snaps to
 head yaw while grabbing, eases toward it while idle). Flight
 heading is `rigYaw + bodyYaw` — the direction the user faces —
 never a stale origin −Z. Extra reach behind the torso is hover
 (no reverse, no trigger-through). In-game yaw rotates around the
-head XZ. The broom look-at is `centre + dir` so the tip leads.
-The blob shadow sits under the head, not the tracking origin.
+head XZ. The broom look-at is `centre − dir` so Object3D +Z
+(bristles) aims backward and the tip (−Z) leads along
+pivot→grip. The blob shadow sits under the head, not the
+tracking origin.
 
 ## Prior art
 
