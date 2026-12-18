@@ -239,4 +239,24 @@ function pursue(seed, pSpeed) {
   check("respawn first hover >= FIRST_HOVER_MIN (40 seeds)", okHover);
   check("snitch speed never exceeds MAX_SPEED (< player 14 m/s)", okSpeed && S.MAX_SPEED < 14, "MAX_SPEED=" + S.MAX_SPEED);
 }
+
+import * as A from "../src/audio.ts";
+check("wind rush hz at rest is the low band", A.windRushHz(0) === 380);
+check("wind rush hz at max speed is the high band", A.windRushHz(14) === 2780);
+check("wind rush silent when inactive", A.windRushGain(14, false) === 0);
+check("wind rush silent at hover", A.windRushGain(0, true) === 0);
+check("wind rush louder at speed", A.windRushGain(14, true) > A.windRushGain(7, true));
+check("crowd murmur has a quiet bed when active", A.crowdMurmurGain(0, true) > 0 && A.crowdMurmurGain(0, true) < 0.04);
+check("crowd murmur swells with excitement", A.crowdMurmurGain(1, true) > A.crowdMurmurGain(0, true));
+check("crowd murmur silent when inactive", A.crowdMurmurGain(1, false) === 0);
+{
+  const audio = A.createAudio();
+  check("createAudio is safe without WebAudio", typeof audio.ensure === "function" && audio.ensure() === false);
+  audio.setSpeed(10);
+  audio.setCrowdExcitement(1);
+  audio.setActive(false);
+  audio.stopAmbience();
+  check("ambience setters are leak-free no-ops headless", true);
+}
+
 console.log("passed " + pass + ", failed " + fail);

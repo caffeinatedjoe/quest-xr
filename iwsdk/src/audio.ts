@@ -1,16 +1,67 @@
-// audio.js — WebAudio sounds, all synthesised (no external assets):
-// a catch chime, and a subtle positional wing-buzz whose PannerNode
-// follows the snitch. The context is created/resumed on a user gesture
-// by the caller (session start / pointer down).
+// audio.ts — WebAudio sounds, all synthesised (no external assets):
+// a catch chime, a positional snitch wing-buzz, speed-reactive wind
+// rush, and a distant stadium crowd murmur. The context is created/
+// resumed on a user gesture by the caller (session start / pointer
+// down). Safe in headless/non-WebAudio environments.
 
-export function createAudio(): { ensure: () => boolean; startBuzz: () => void; stopBuzz: () => void; setBuzzPosition: (x: number, y: number, z: number) => void; updateListener: (position: {x:number;y:number;z:number}, forward: {x:number;y:number;z:number}, up: {x:number;y:number;z:number}) => void; chime: () => void; bludgerCue: () => void; bludgerThud: () => void } {
+export function windRushHz(speedMps: number): number {
+  const s = speedMps > 0 ? speedMps : 0;
+  const k = s > 14 ? 1 : s / 14;
+  return 380 + k * 2400;
+}
+
+export function windRushGain(speedMps: number, active: boolean): number {
+  if (!active) return 0;
+  const s = speedMps > 0 ? speedMps : 0;
+  const k = s > 14 ? 1 : s / 14;
+  return k * k * 0.14;
+}
+
+export function crowdMurmurGain(excitement: number, active: boolean): number {
+  if (!active) return 0;
+  const e = excitement < 0 ? 0 : excitement > 1 ? 1 : excitement;
+  return 0.016 + e * 0.09;
+}
+
+function makeNoiseBuffer(ctx: AudioContext): AudioBuffer {
+  const len = Math.max(1, Math.floor(ctx.sampleRate * 1.5));
+  const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+  return buf;
+}
+
+export function createAudio(): {
+  ensure: () => boolean;
+  startBuzz: () => void;
+  stopBuzz: () => void;
+  setBuzzPosition: (x: number, y: number, z: number) => void;
+  updateListener: (position: {x:number;y:number;z:number}, forward: {x:number;y:number;z:number}, up: {x:number;y:number;z:number}) => void;
+  chime: () => void;
+  bludgerCue: () => void;
+  bludgerThud: () => void;
+  startAmbience: () => void;
+  stopAmbience: () => void;
+  setSpeed: (speedMps: number) => void;
+  setCrowdExcitement: (excitement: number) => void;
+  setActive: (active: boolean) => void;
+} {
   let ctx: AudioContext | null = null;
   let buzzOsc: OscillatorNode | null = null;
   let buzzGain: GainNode | null = null;
   let buzzLfo: OscillatorNode | null = null;
   let panner: PannerNode | null = null;
+  let noiseBuf: AudioBuffer | null = null;
+  let windSrc: AudioBufferSourceNode | null = null;
+  let windFilter: BiquadFilterNode | null = null;
+  let windGain: GainNode | null = null;
+  let crowdSrc: AudioBufferSourceNode | null = null;
+  let crowdFilter: BiquadFilterNode | null = null;
+  let crowdGain: GainNode | null = null;
+  let active = false;
+  let lastSpeed = 0;
+  let lastExcitement = 0;
 
-  // Create (once) and resume the AudioContext. Safe to call repeatedly.
   function ensure(): boolean {
     try {
       if (!ctx) {
@@ -20,9 +71,38 @@ export function createAudio(): { ensure: () => boolean; startBuzz: () => void; s
       }
       if (ctx.state === 'suspended') ctx.resume();
       return true;
-    } catch (err) {
+    } catch {
       return false;
     }
+  }
+
+  function running(): boolean {
+    return !!ctx && ctx.state === 'running' && active;
+  }
+
+  function rampGain(node: GainNode | null, value: number, tau = 0.08): void {
+    if (!node || !ctx) return;
+    try {
+      node.gain.setTargetAtTime(value, ctx.currentTime, tau);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function applyWind(): void {
+    if (!windFilter || !windGain || !ctx) return;
+    try {
+      const hz = windRushHz(lastSpeed);
+      windFilter.frequency.setTargetAtTime(hz, ctx.currentTime, 0.08);
+      rampGain(windGain, windRushGain(lastSpeed, running()), 0.1);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function applyCrowd(): void {
+    if (!crowdGain) return;
+    rampGain(crowdGain, crowdMurmurGain(lastExcitement, running()), 0.18);
   }
 
   function startBuzz(): void {
@@ -37,7 +117,7 @@ export function createAudio(): { ensure: () => boolean; startBuzz: () => void; s
       buzzGain.gain.value = 0.0;
       buzzLfo = ctx.createOscillator();
       buzzLfo.type = 'square';
-      buzzLfo.frequency.value = 23; // wing-beat pulsing
+      buzzLfo.frequency.value = 23;
       const lfoGain = ctx.createGain();
       lfoGain.gain.value = 0.035;
       buzzOsc = ctx.createOscillator();
@@ -51,7 +131,7 @@ export function createAudio(): { ensure: () => boolean; startBuzz: () => void; s
       buzzOsc.start();
       buzzLfo.start();
       buzzGain.gain.setTargetAtTime(0.05, ctx.currentTime, 0.4);
-    } catch (err) {
+    } catch {
       buzzOsc = null;
     }
   }
@@ -66,11 +146,11 @@ export function createAudio(): { ensure: () => boolean; startBuzz: () => void; s
         try {
           osc.stop();
           lfo?.stop();
-        } catch (err) {
+        } catch {
           /* already stopped */
         }
       }, 400);
-    } catch (err) {
+    } catch {
       /* ignore */
     }
     buzzOsc = null;
@@ -79,11 +159,6 @@ export function createAudio(): { ensure: () => boolean; startBuzz: () => void; s
     buzzGain = null;
   }
 
-  // Point the listener at the active camera's world pose. `position`,
-  // `forward` and `up` are plain {x,y,z} objects the caller refills each
-  // frame — no allocation here. Without this the HRTF panner positions
-  // the buzz relative to the origin, not the player. No-op until the
-  // context exists (first user gesture).
   function updateListener(position: {x:number;y:number;z:number}, forward: {x:number;y:number;z:number}, up: {x:number;y:number;z:number}): void {
     if (!ctx || !position || !forward || !up) return;
     try {
@@ -103,12 +178,11 @@ export function createAudio(): { ensure: () => boolean; startBuzz: () => void; s
         listener.setPosition(position.x, position.y, position.z);
         listener.setOrientation(forward.x, forward.y, forward.z, up.x, up.y, up.z);
       }
-    } catch (err) {
+    } catch {
       /* ignore */
     }
   }
 
-  // Move the buzz source to the snitch position (world space).
   function setBuzzPosition(x: number, y: number, z: number): void {
     if (!panner || !ctx) return;
     try {
@@ -119,12 +193,11 @@ export function createAudio(): { ensure: () => boolean; startBuzz: () => void; s
       } else if (panner.setPosition) {
         panner.setPosition(x, y, z);
       }
-    } catch (err) {
+    } catch {
       /* ignore */
     }
   }
 
-  // Two-note golden chime (E6 then B6) with a soft decay.
   function chime(): void {
     if (!ensure() || !ctx) return;
     try {
@@ -144,13 +217,11 @@ export function createAudio(): { ensure: () => boolean; startBuzz: () => void; s
         osc.start(start);
         osc.stop(start + 0.8);
       }
-    } catch (err) {
+    } catch {
       /* ignore */
     }
   }
 
-  // Bludger lock-on cue: a descending two-note whistle so the player
-  // hears the dive coming before (or as) the ball visibly banks in.
   function bludgerCue(): void {
     if (!ensure() || !ctx) return;
     try {
@@ -167,12 +238,11 @@ export function createAudio(): { ensure: () => boolean; startBuzz: () => void; s
       gain.connect(ctx.destination);
       osc.start(t0);
       osc.stop(t0 + 0.7);
-    } catch (err) {
+    } catch {
       /* ignore */
     }
   }
 
-  // Bludger hit: a short low thump.
   function bludgerThud(): void {
     if (!ensure() || !ctx) return;
     try {
@@ -189,10 +259,111 @@ export function createAudio(): { ensure: () => boolean; startBuzz: () => void; s
       gain.connect(ctx.destination);
       osc.start(t0);
       osc.stop(t0 + 0.35);
-    } catch (err) {
+    } catch {
       /* ignore */
     }
   }
 
-  return { ensure, startBuzz, stopBuzz, setBuzzPosition, updateListener, chime, bludgerCue, bludgerThud };
+  function startAmbience(): void {
+    if (!ensure() || !ctx || windSrc) return;
+    try {
+      if (!noiseBuf) noiseBuf = makeNoiseBuffer(ctx);
+      windFilter = ctx.createBiquadFilter();
+      windFilter.type = 'bandpass';
+      windFilter.frequency.value = windRushHz(0);
+      windFilter.Q.value = 0.8;
+      windGain = ctx.createGain();
+      windGain.gain.value = 0;
+      windSrc = ctx.createBufferSource();
+      windSrc.buffer = noiseBuf;
+      windSrc.loop = true;
+      windSrc.connect(windFilter);
+      windFilter.connect(windGain);
+      windGain.connect(ctx.destination);
+      windSrc.start();
+
+      crowdFilter = ctx.createBiquadFilter();
+      crowdFilter.type = 'lowpass';
+      crowdFilter.frequency.value = 880;
+      crowdFilter.Q.value = 0.5;
+      crowdGain = ctx.createGain();
+      crowdGain.gain.value = 0;
+      crowdSrc = ctx.createBufferSource();
+      crowdSrc.buffer = noiseBuf;
+      crowdSrc.loop = true;
+      crowdSrc.connect(crowdFilter);
+      crowdFilter.connect(crowdGain);
+      crowdGain.connect(ctx.destination);
+      crowdSrc.start();
+
+      active = true;
+      applyWind();
+      applyCrowd();
+    } catch {
+      windSrc = null;
+      crowdSrc = null;
+    }
+  }
+
+  function stopAmbience(): void {
+    active = false;
+    lastSpeed = 0;
+    lastExcitement = 0;
+    applyWind();
+    applyCrowd();
+    const w = windSrc;
+    const c = crowdSrc;
+    const wf = windFilter;
+    const cf = crowdFilter;
+    const wg = windGain;
+    const cg = crowdGain;
+    windSrc = null;
+    crowdSrc = null;
+    windFilter = null;
+    crowdFilter = null;
+    windGain = null;
+    crowdGain = null;
+    if (!ctx) return;
+    try {
+      setTimeout(() => {
+        try {
+          w?.stop();
+          c?.stop();
+          w?.disconnect();
+          c?.disconnect();
+          wf?.disconnect();
+          cf?.disconnect();
+          wg?.disconnect();
+          cg?.disconnect();
+        } catch {
+          /* already stopped */
+        }
+      }, 250);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function setSpeed(speedMps: number): void {
+    lastSpeed = speedMps;
+    applyWind();
+  }
+
+  function setCrowdExcitement(excitement: number): void {
+    lastExcitement = excitement;
+    applyCrowd();
+  }
+
+  function setActive(on: boolean): void {
+    if (on) startAmbience();
+    active = on;
+    applyWind();
+    applyCrowd();
+  }
+
+  return {
+    ensure, startBuzz, stopBuzz, setBuzzPosition, updateListener,
+    chime, bludgerCue, bludgerThud,
+    startAmbience, stopAmbience, setSpeed, setCrowdExcitement, setActive,
+  };
 }

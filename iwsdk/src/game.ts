@@ -91,9 +91,11 @@ import {
   createRng,
 } from './snitch-ai.js';
 import type { SnitchState } from './snitch-ai.js';
-import { buildPitch, hoopPass } from './pitch.js';
+import { buildPitch, hoopPass, SUN_DIR } from './pitch.js';
 import type { PitchVisual } from './pitch.js';
 import { EXCITEMENT_DECAY_SEC } from './crowd.js';
+import { buildAtmosphere } from './atmosphere.js';
+import type { AtmosphereVisual } from './atmosphere.js';
 import { buildBroom, BROOM_TIP_Z } from './broom.js';
 import { buildSnitch } from './snitch.js';
 import { createStartPanel, createBroomHud, createCaughtPanel } from './hud.js';
@@ -165,6 +167,7 @@ export class QuidditchSystem extends createSystem({}) {
   private bludgerHitCount = 0;
   private aiPlayers: ReturnType<typeof buildAiPlayers> | null = null;
   private pitchVisual: PitchVisual | null = null;
+  private atmosphere: AtmosphereVisual | null = null;
 
   // ?perf=1 head-locked FPS overlay (off unless requested).
   private perfEnabled = false;
@@ -311,6 +314,9 @@ export class QuidditchSystem extends createSystem({}) {
     }
 
     this.pitchVisual = buildPitch(this.sceneRef, this.rendererRef);
+    this.atmosphere = buildAtmosphere(SUN_DIR);
+    this.atmosphere.attach(this.cameraRef);
+    this.sceneRef.add(this.atmosphere.motes);
 
     // Broom + its HUD. Parent to the rig so a local hip placement
     // stays pinned under the player at any translation/yaw; a scene
@@ -820,6 +826,8 @@ export class QuidditchSystem extends createSystem({}) {
     if (presenting && !this.wasPresenting) {
       this.audio.ensure();
       this.audio.startBuzz();
+      this.audio.startAmbience();
+      this.audio.setActive(true);
       this.startPanel.visible = false;
       this.roundStart = this.simTime;
       this.speedSmooth = 0;
@@ -839,6 +847,8 @@ export class QuidditchSystem extends createSystem({}) {
       this.broomDirSmooth.set(0, 0, -1);
     } else if (!presenting && this.wasPresenting) {
       this.audio.stopBuzz();
+      this.audio.setActive(false);
+      this.audio.stopAmbience();
       this.held = false;
       this.steeringHand = -1;
       this.grabbingHands = [false, false];
@@ -1145,6 +1155,10 @@ export class QuidditchSystem extends createSystem({}) {
     this.prevHead.z = this.plainHead.z;
     this.headReady = true;
     this.pitchVisual?.crowd.setExcitement(this.excitement);
+    this.atmosphere?.update(this.simTime, this.speedSmooth);
+    this.audio.setActive(presenting || this.desktopStarted);
+    this.audio.setSpeed(this.speedSmooth);
+    this.audio.setCrowdExcitement(this.excitement);
 
     if (this.viewMode) {
       this.snitch.pos.x = this.viewSnitchPos.x;
