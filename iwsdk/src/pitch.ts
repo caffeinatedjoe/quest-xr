@@ -12,6 +12,8 @@ import * as THREE from '@iwsdk/core';
 import type { Scene, Group, Mesh, InstancedMesh } from '@iwsdk/core';
 import { buildVista, VISTA_APRON_RADIUS } from './vista.js';
 import type { VistaVisual } from './vista.js';
+import { buildCastle } from './castle.js';
+import type { CastleVisual } from './castle.js';
 
 export const PITCH_LENGTH = 120; // long axis (x), metres
 export const PITCH_WIDTH = 45; // short axis (z), metres
@@ -770,6 +772,7 @@ export type PitchVisual = {
   stands: { blocks: InstancedMesh; banners: InstancedMesh };
   towers: { boxes: InstancedMesh; drapes: InstancedMesh };
   vista: VistaVisual;
+  castle: CastleVisual;
   update: (time: number) => void;
 };
 
@@ -810,8 +813,9 @@ export function buildPitch(scene: Scene, renderer: THREE.WebGLRenderer): PitchVi
   const stands = buildStands(scene);
   const towers = buildTowers(scene);
   const vista = buildVista(scene, SUN_DIR);
+  const castle = buildCastle(scene, SUN_DIR);
   return {
-    field, hoops, stands, towers, vista,
+    field, hoops, stands, towers, vista, castle,
     update(time: number) {
       for (let i = 0; i < timeUniforms.length; i++) timeUniforms[i]!.value = time;
     },
