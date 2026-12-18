@@ -56,6 +56,37 @@ Smoothing was already `1 − exp(−dt/τ)` (not a fixed alpha) — the
 lag was the *space*, not the integrator. Re-grab still resets
 neutral, but only after a real release, not a dropout.
 
+**Round 4 — physical walking / turning on Quest 2.** Rig-local
+poses stopped the float-away, but three frame-of-reference bugs
+survived playtest:
+
+1. **Backwards flight.** Speed was already ≥ 0, but velocity was
+   applied along the XR origin's −Z (`rig.rotation.y`). Physically
+   turning 180° in the room left that axis *behind* the user, so
+   "forward" speed flew them backwards. Grab also **froze** body
+   yaw in that stale origin frame, so a whole-body turn with the
+   hands in front looked like a 180° stick deflection and spun
+   the yaw rate into saturation.
+2. **Orbital swing.** In-game turning rotated the origin around
+   its tracking-space `(0, 0)`. After the user walked a metre in
+   the room, that pivot was a metre from their head, so a turn
+   swung them sideways/backwards in an arc.
+3. **Broom tip vs bristles.** `Object3D.lookAt` (not Camera/Light)
+   aims local **+Z** at the target. The broom tip is local −Z
+   and the bristles are +Z, so looking at `centre + dir` pointed
+   the bristles forward and the tip at the hip. The look-at
+   target is `centre − dir` so the tip leads along pivot→grip.
+
+Fixed: the control frame is **headset-tied** (body yaw snaps to
+head yaw while grabbing, eases toward it while idle). Flight
+heading is `rigYaw + bodyYaw` — the direction the user faces —
+never a stale origin −Z. Extra reach behind the torso is hover
+(no reverse, no trigger-through). In-game yaw rotates around the
+head XZ. The broom look-at is `centre − dir` so Object3D +Z
+(bristles) aims backward and the tip (−Z) leads along
+pivot→grip. The blob shadow sits under the head, not the
+tracking origin.
+
 ## Prior art
 
 Grab-relative / clutch-style / virtual-joystick-from-hand-offset
@@ -88,9 +119,12 @@ somewhere when I start”:
   <https://developers.meta.com/horizon/design/locomotion-input-maps/>
 - **Meta, *Locomotion user preferences***: direction mapping
   options include *initial* head-relative and *initial*
-  hand-relative — freeze the reference when the input starts, so
-  later head motion does not retarget the stick. We freeze body
-  yaw at grab and advance it only by *flight* yaw.
+  hand-relative. We record the grab-time pivot→hand vector in
+  the headset frame (so a still hand is hover) but **keep that
+  frame tied to the headset** while held — a physical turn in
+  the room must not invert into backwards flight. In-game yaw
+  is applied to the origin, not to the stick, so steering does
+  not feed back.
   <https://developers.meta.com/horizon/design/locomotion-user-preferences/>
 - **Unity Input System stick deadzone**: radial deadzone, then
   remap the remaining `[min, max]` to `[0, 1]`. Same shape as our
@@ -107,28 +141,34 @@ somewhere when I start”:
   <https://developers.meta.com/horizon/documentation/unity/unity-isdk-movement-providers/>
 
 Adopted: fist/squeeze is the gate; the grab-time pivot→hand vector
-is the joystick origin; extra reach is throttle; angular offset is
-rate-control steering; radial + angular deadzones; body frame that
-does not snap to head yaw; no camera roll; existing speed vignette.
+is the joystick origin; extra reach is forward-only throttle;
+angular offset is rate-control steering; radial + angular
+deadzones; headset-tied body frame (smoothed idle, snapped while
+grabbing); yaw the origin around the head; no camera roll;
+existing speed vignette.
 
 ## Model
 
 WebXR exposes head pose + hands/controllers only, so the body is
 estimated:
 
-1. **Body yaw.** Stored **relative to the rig**. While idle, a
-   low-pass of horizontal head yaw vs the origin (tau
-   `bodyYawSmoothTauSec`) so a glance does not yank the parked
-   broom. On grab it **freezes in rig-local**; the origin's own
-   yaw already carries a held offset, so we do **not** add
-   `Δ flightYaw` on top (that was the world-space formulation).
-   Looking around never steers.
-2. **Body pivot** (hip/crotch), in **rig-local**. Below the head
-   at a fraction of head height above the origin floor (`floorY`
-   = 0), shifted slightly backward along *body* forward. **Not
-   smoothed** — a low-pass here is what lagged the hip in flight.
-   The same local hip is used every frame while the origin
-   translates and yaws, so the broom stays pinned.
+1. **Body yaw.** Stored **relative to the rig** (horizontal
+   headset yaw minus origin yaw). While idle, a low-pass of
+   head yaw (tau `bodyYawSmoothTauSec`) so a glance does not
+   yank the parked broom. While grabbing it **snaps to the
+   headset** — Joe's frame "follows the user around." A
+   whole-body turn in the room keeps the stick in front of
+   the rider and cannot invert into backwards flight. In-game
+   turning yaws the origin, not this value, so steering does
+   not feed back. A tiny still-hands glance stays inside
+   `yawDeadzoneDeg`; a held look-around retargets the stick
+   (the frame is the headset, not the room).
+2. **Body pivot** (hip/crotch), in **rig-local**. Below the
+   **current** head XZ at a fraction of head height above the
+   origin floor (`floorY` = 0), shifted slightly backward along
+   *body* forward. Follows physical walking; never a room-fixed
+   point. **Not smoothed** — a low-pass here is what lagged the
+   hip in flight.
 3. **Grip point**, in **rig-local**. The gripping
    hand/controller (wrist for tracked hands, grip space for
    controllers). The hand that started the grab is locked
@@ -145,9 +185,16 @@ estimated:
    **not**.
 5. **Broom mesh** is a **child of the XR origin**, placed along
    pivot→grip in rig-local every frame: shaft through the grip at
-   broom-local Z `gripLocalZ`. No grip → neutral forward pose
-   pinned at the local hip (also the desktop pose). Visual only —
-   it does not drive speed.
+   broom-local Z `gripLocalZ`, tip (−Z) along that vector. No
+   grip → neutral forward pose pinned at the local hip (also the
+   desktop pose). Visual only — it does not drive speed.
+6. **Flight heading** is `wrap(rigYawRight + bodyYaw)`: the
+   direction the user is facing, not origin −Z. Speed is clamped
+   ≥ 0. Extra reach with the broom behind the torso (`body.z ≤
+   0`) is hover.
+7. **In-game yaw** rotates the origin **around the head XZ**
+   (`yawRigAroundHead`) so walking off the tracking origin
+   cannot produce an orbital swing.
 
 ## Formulas
 
@@ -158,8 +205,12 @@ right = +90°; pitch + = climb). `offset = grip − pivot`,
 - **Speed:** `extra = reach − grabReach`. 0 at/below
   `reachDeadzoneM`, smoothstep to `maxSpeedMps` at
   `reachFullExtraM` (default 0.30 m, same as the old push-to-full).
-  Pulling back to or inside the grab distance is hover. Trigger
-  adds `trigger·boost`, clamped to `maxSpeedMps`.
+  Pulling back to or inside the grab distance is hover. If the
+  current vector is in the rear hemisphere of the headset frame
+  (`body.z ≤ 0`), speed is 0 (no reverse, no trigger boost).
+  Otherwise trigger adds `trigger·boost`, clamped to
+  `maxSpeedMps`. Flight velocity is along the headset heading,
+  never a negative multiple of origin −Z.
 - **Yaw error** `wrap(bodyYaw(offset) − bodyYaw(neutral))`, then
   exp-smoothed with `yawInputSmoothTauSec` (`1 − exp(−dt/τ)`, same
   result at 72 and 90 Hz). **Turn rate**: 0 inside

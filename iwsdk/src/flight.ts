@@ -228,10 +228,11 @@ export function smoothTau(current: number, target: number, dt: number, tauSec: n
 // Flight velocity for one step: horizontal forward (unit {x,z}) at `speed`,
 // plus the vertical component from pitch. Writes into `out`, returns it.
 export function flightVelocity(forward: Vec3Like, pitch: number, speed: number, out: Vec3Like): Vec3Like {
-  const vy = climbRate(pitch, speed);
-  out.x = forward.x * speed;
+  const spd = Math.max(0, isFinite(speed) ? speed : 0);
+  const vy = climbRate(pitch, spd);
+  out.x = forward.x * spd;
   out.y = vy;
-  out.z = forward.z * speed;
+  out.z = forward.z * spd;
   return out;
 }
 

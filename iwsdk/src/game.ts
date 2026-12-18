@@ -63,6 +63,9 @@ import {
   resetBroomSession,
   stepBroomSession,
   yawRightToForward,
+  flightHeadingDeg,
+  yawRigAroundHead,
+  broomTipLookAt,
   createOneEuro3,
   resetOneEuro3,
   stepGripLocalHold,
@@ -197,7 +200,9 @@ export class QuidditchSystem extends createSystem({}) {
   private steeringHand = -1;
   // Grab-relative broom control (broom-control.ts). Pivot and grip
   // live in rig-local space so the hip stays pinned under the head
-  // while the origin flies. The broom is a child of the rig.
+  // (follows walking). The control frame is headset-tied; flight
+  // is along that heading, never a stale origin -Z. The broom is a
+  // child of the rig.
   private pivotSmoothV = new Vector3();
   private gripSmoothV = new Vector3();
   private broomDirSmooth = new Vector3(0, 0, -1);
@@ -705,7 +710,9 @@ export class QuidditchSystem extends createSystem({}) {
     this.broom.position.copy(this.tmpC);
     this.dummy.position.copy(this.tmpC);
     this.dummy.up.set(0, 1, 0);
-    this.tmpB.copy(this.tmpC).addScaledVector(this.tmpDir, -1);
+    // dummy is a plain Object3D: lookAt aims local +Z at the target.
+    // Broom tip is local -Z, so look at centre − dir (pivot→grip).
+    broomTipLookAt(this.tmpC, this.tmpDir, this.tmpB);
     this.dummy.lookAt(this.tmpB);
     this.broom.quaternion.copy(this.dummy.quaternion);
     this.broomDirV.copy(this.tmpDir);
@@ -807,6 +814,9 @@ export class QuidditchSystem extends createSystem({}) {
     }
     this.wasPresenting = presenting;
 
+    // Rig-only forward this frame, from origin yaw. Rebuilt every
+    // update so last frame's composed (rig+body) heading cannot
+    // accumulate into this.plainFwd.
     const yaw = this.rig.rotation.y;
     this.plainFwd.x = -Math.sin(yaw);
     this.plainFwd.z = -Math.cos(yaw);
@@ -878,12 +888,19 @@ export class QuidditchSystem extends createSystem({}) {
       // when both hands hold — see gripPointFromHands).
       this.steeringHand = !anyGrab ? -1 : masked.left ? 0 : 1;
 
-      // Body yaw is stored *relative to the rig*. Pivot/grip/placement
-      // are rig-local. Passing world head/flight yaw here would double
-      // the origin's rotation and steer from a lagged world hip.
+      // Body yaw is stored *relative to the rig* (headset yaw minus
+      // origin yaw). Pivot/grip/placement are rig-local. Passing
+      // world head/flight yaw here would double the origin's
+      // rotation. While grabbing, body yaw snaps to this headset
+      // yaw so a physical turn in the room cannot invert steering.
       this.cameraRef.getWorldDirection(this.tmpB);
-      const headYawWorld = yawRightFromDir(this.tmpB);
       const flightYawDeg = yawRightFromDir(this.plainFwd);
+      const horiz = Math.hypot(this.tmpB.x, this.tmpB.z);
+      // Straight-up looks make atan2(x, -z) jump; keep the last
+      // headset yaw so the control frame does not invert.
+      const headYawWorld = horiz > 0.15
+        ? yawRightFromDir(this.tmpB)
+        : wrapDeg(flightYawDeg + this.broomSession.bodyYawDeg);
       const headYawLocal = wrapDeg(headYawWorld - flightYawDeg);
       const gripWorld = gripPointFromHands(
         this.sourcePos[0]!, this.sourcePos[1]!,
@@ -986,15 +1003,41 @@ export class QuidditchSystem extends createSystem({}) {
 
     // Bludger hit: brief slowdown (never a stop, never death).
     if (this.slowTimer > 0) targetSpeed *= 0.45;
-    this.speedSmooth = smooth(this.speedSmooth, targetSpeed, dt, SPEED_SMOOTHNESS);
+    this.speedSmooth = Math.max(0, smooth(this.speedSmooth, targetSpeed, dt, SPEED_SMOOTHNESS));
     this.turnSmooth = smooth(this.turnSmooth, targetTurn, dt, TURN_SMOOTHNESS);
     if (!this.viewMode) {
-      this.rig.rotation.y -= ((this.turnSmooth * Math.PI) / 180) * dt;
+      // Fly along the headset-tied heading (rig yaw + body yaw), not
+      // a stale origin -Z. A user who has physically turned around
+      // therefore flies the way they face. Re-read origin yaw here
+      // (do not compose from a possibly already-written plainFwd).
+      if (presenting) {
+        const ry = this.rig.rotation.y;
+        this.plainFwd.x = -Math.sin(ry);
+        this.plainFwd.z = -Math.cos(ry);
+        this.plainFwd.y = 0;
+        yawRightToForward(
+          flightHeadingDeg(yawRightFromDir(this.plainFwd), this.broomSession.bodyYawDeg),
+          this.plainFwd,
+        );
+      }
+      this.cameraRef.getWorldPosition(this.tmpA);
+      this.rig.worldToLocal(this.tmpA);
+      let deltaYaw = -((this.turnSmooth * Math.PI) / 180) * dt;
       // Hit wobble: yaw oscillation only — the horizon never rolls.
       if (this.wobbleTimer > 0) {
         this.wobbleTimer -= dt;
         const wob = Math.sin(this.simTime * 9) * 0.55 * Math.max(0, this.wobbleTimer / 0.9);
-        this.rig.rotation.y += wob * dt;
+        deltaYaw += wob * dt;
+      }
+      // Rotate around the head XZ, not the tracking origin: walking
+      // 1 m in the room then turning used to swing the player in an arc.
+      if (deltaYaw !== 0) {
+        const newYaw = yawRigAroundHead(
+          this.rig.position, this.rig.rotation.y, this.tmpA, deltaYaw, this.tmpPivot,
+        );
+        this.rig.rotation.y = newYaw;
+        this.rig.position.x = this.tmpPivot.x;
+        this.rig.position.z = this.tmpPivot.z;
       }
       flightVelocity(this.plainFwd, pitchInput, this.speedSmooth, this.plainVel);
       this.plainPos.x = this.rig.position.x + this.plainVel.x * dt + this.knockVel.x * dt;
@@ -1123,8 +1166,8 @@ export class QuidditchSystem extends createSystem({}) {
 
     if (this.aiPlayers && !this.viewMode) this.aiPlayers.update(this.simTime);
 
-    this.blobShadow.position.x = this.rig.position.x;
-    this.blobShadow.position.z = this.rig.position.z;
+    this.blobShadow.position.x = this.plainHead.x;
+    this.blobShadow.position.z = this.plainHead.z;
     const shadowScale = 1 + this.rig.position.y * 0.05;
     this.blobShadow.scale.set(shadowScale, shadowScale, 1);
     this.blobMat.opacity = Math.max(0.05, 0.32 - this.rig.position.y * 0.01);
