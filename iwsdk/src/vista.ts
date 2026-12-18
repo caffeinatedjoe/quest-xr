@@ -82,9 +82,12 @@ function tintGeo(geo: THREE.BufferGeometry, hex: number, shadeY = 0.22): THREE.B
   return geo;
 }
 
+// Open-ended trunks/cones (Pass 2 reclaim): caps are buried inside
+// the tier above, so dropping them halves tree cost with zero visual
+// change at distance — the saving funds ~60 more trees.
 function makePineGeo(): THREE.BufferGeometry {
   const parts: THREE.BufferGeometry[] = [];
-  parts.push(tintGeo(xform(new THREE.CylinderGeometry(0.17, 0.3, 2.8, 6, 1), 0, 1.0, 0, 0, 0, 0, 1, 1, 1), 0x4a3218, 0.18));
+  parts.push(tintGeo(xform(new THREE.CylinderGeometry(0.17, 0.3, 2.8, 6, 1, true), 0, 1.0, 0, 0, 0, 0, 1, 1, 1), 0x4a3218, 0.18));
   const tiers: [number, number, number, number][] = [
     [1.9, 2.4, 2.7, 0x1c4a28],
     [1.45, 2.1, 3.8, 0x245830],
@@ -92,33 +95,42 @@ function makePineGeo(): THREE.BufferGeometry {
     [0.55, 1.5, 5.7, 0x387048],
   ];
   for (const [rad, h, y, hex] of tiers) {
-    parts.push(tintGeo(xform(new THREE.ConeGeometry(rad, h, 6, 1), 0, y, 0, 0, 0, 0, 1, 1, 1), hex, 0.3));
+    parts.push(tintGeo(xform(new THREE.ConeGeometry(rad, h, 6, 1, true), 0, y, 0, 0, 0, 0, 1, 1, 1), hex, 0.3));
   }
   return mergeParts(parts);
 }
 
 function makeSpruceGeo(): THREE.BufferGeometry {
   const parts: THREE.BufferGeometry[] = [];
-  parts.push(tintGeo(xform(new THREE.CylinderGeometry(0.13, 0.24, 3.2, 6, 1), 0, 1.1, 0, 0, 0, 0, 1, 1, 1), 0x3a2814, 0.18));
+  parts.push(tintGeo(xform(new THREE.CylinderGeometry(0.13, 0.24, 3.2, 6, 1, true), 0, 1.1, 0, 0, 0, 0, 1, 1, 1), 0x3a2814, 0.18));
   const tiers: [number, number, number][] = [
     [1.25, 2.2, 2.9], [1.05, 2.0, 4.0], [0.82, 1.8, 5.0], [0.55, 1.6, 5.95], [0.28, 1.3, 6.8],
   ];
   const greens = [0x163820, 0x1c4a28, 0x215430, 0x2a6040, 0x33704a];
   for (let i = 0; i < tiers.length; i++) {
     const [rad, h, y] = tiers[i]!;
-    parts.push(tintGeo(xform(new THREE.ConeGeometry(rad, h, 6, 1), 0, y, 0, 0, 0, 0, 1, 1, 1), greens[i]!, 0.3));
+    parts.push(tintGeo(xform(new THREE.ConeGeometry(rad, h, 6, 1, true), 0, y, 0, 0, 0, 0, 1, 1, 1), greens[i]!, 0.3));
   }
   return mergeParts(parts);
 }
 
+type TreeSpot = {
+  x: number; z: number; s: number; yaw: number; tint: number;
+  lean: number; leanDir: number;
+};
+
 function plantTrees(
   geo: THREE.BufferGeometry,
   mat: THREE.MeshStandardMaterial,
-  spots: { x: number; z: number; s: number; yaw: number; tint: number }[],
+  spots: TreeSpot[],
 ): InstancedMesh {
   const mesh = new THREE.InstancedMesh(geo, mat, Math.max(1, spots.length));
   const m = new THREE.Matrix4();
   const q = new THREE.Quaternion();
+  const qYaw = new THREE.Quaternion();
+  const qLean = new THREE.Quaternion();
+  const up = new THREE.Vector3(0, 1, 0);
+  const axis = new THREE.Vector3();
   const p = new THREE.Vector3();
   const s = new THREE.Vector3();
   const c = new THREE.Color();
@@ -126,8 +138,12 @@ function plantTrees(
     const sp = spots[i]!;
     // Trunk buried slightly into the sculpted ground — nothing floats.
     p.set(sp.x, terrainHeight(sp.x, sp.z) - 0.35 * sp.s, sp.z);
-    q.setFromAxisAngle(new THREE.Vector3(0, 1, 0), sp.yaw);
-    s.set(sp.s, sp.s, sp.s);
+    qYaw.setFromAxisAngle(up, sp.yaw);
+    // Subtle organic lean (≤3.5°) in a per-tree direction.
+    axis.set(Math.cos(sp.leanDir), 0, Math.sin(sp.leanDir));
+    qLean.setFromAxisAngle(axis, sp.lean);
+    q.copy(qYaw).multiply(qLean);
+    s.set(sp.s, sp.s * (0.92 + (sp.tint % 7) * 0.02), sp.s);
     m.compose(p, q, s);
     mesh.setMatrixAt(i, m);
     mesh.setColorAt(i, c.setHex(sp.tint));
@@ -141,42 +157,65 @@ function plantTrees(
   return mesh;
 }
 
-function treeSpots(kind: 'pine' | 'spruce'): { x: number; z: number; s: number; yaw: number; tint: number }[] {
-  const out: { x: number; z: number; s: number; yaw: number; tint: number }[] = [];
-  const count = kind === 'pine' ? 100 : 76;
+// Dense organic groves (Pass 2): trees cluster in natural stands on
+// the rolling embankments framing the stadium instead of sparse evenly
+// spaced solo cones. ~230 instanced conifers in the same 2 draws,
+// on the new close-in knolls where they silhouette against sky and
+// heather slopes. Every spot is seated by plantTrees on terrainHeight.
+function treeSpots(kind: 'pine' | 'spruce'): TreeSpot[] {
+  const out: TreeSpot[] = [];
+  const groves = kind === 'pine' ? 26 : 20;
   const seed = kind === 'pine' ? 17 : 91;
   const tints = kind === 'pine'
-    ? [0xe8f0e4, 0xd4e8d0, 0xc8dcc4, 0xf0e8d8]
-    : [0xd8e8d4, 0xc4dcc8, 0xe4f0dc, 0xc8d4c0];
-  for (let i = 0; i < count; i++) {
-    const u = hash01(seed + i * 3.1);
-    const v = hash01(seed + i * 7.7 + 4);
-    const w = hash01(seed + i * 13.3 + 9);
-    let r: number;
-    let a: number;
-    const belt = i % 5;
-    if (belt === 0) {
-      r = 96 + u * 30;
-      a = (i / count) * Math.PI * 2 + v * 0.12;
-    } else if (belt === 1) {
-      const axis = (i % 4) * (Math.PI / 2) + (v - 0.5) * 0.55;
-      r = 104 + u * 30;
-      a = axis;
-    } else if (belt === 2) {
-      a = Math.atan2(CASTLE_ANCHOR.z, CASTLE_ANCHOR.x) + (u - 0.5) * 1.15;
-      r = Math.hypot(CASTLE_ANCHOR.x, CASTLE_ANCHOR.z) - 34 - v * 22;
+    ? [0xe8f0e4, 0xd4e8d0, 0xc8dcc4, 0xf0e8d8, 0xbdd4b4]
+    : [0xd8e8d4, 0xc4dcc8, 0xe4f0dc, 0xc8d4c0, 0xaec8ae];
+  for (let g = 0; g < groves; g++) {
+    const gu = hash01(seed + g * 5.7);
+    const gv = hash01(seed + g * 11.3 + 4);
+    const gw = hash01(seed + g * 19.1 + 9);
+    // Grove centres in three bands: near framing ring (96–145 m),
+    // mid knolls (145–240 m), and the castle-valley approach.
+    let gr: number;
+    let ga: number;
+    const band = g % 3;
+    if (band === 0) {
+      gr = 98 + gu * 47;
+      ga = (g / groves) * Math.PI * 2 * 1.35 + gv * 0.8;
+    } else if (band === 1) {
+      gr = 145 + gu * 95;
+      ga = (g / groves) * Math.PI * 2 * 1.9 + gv * 0.9;
     } else {
-      r = 150 + u * 150;
-      a = (i / count) * Math.PI * 2 * 1.7 + v * 0.4;
+      ga = Math.atan2(CASTLE_ANCHOR.z, CASTLE_ANCHOR.x) + (gu - 0.5) * 1.5;
+      gr = Math.hypot(CASTLE_ANCHOR.x, CASTLE_ANCHOR.z) - 40 - gv * 70;
     }
-    const x = Math.cos(a) * r;
-    const z = Math.sin(a) * r;
-    if (Math.hypot(x - CASTLE_ANCHOR.x, z - CASTLE_ANCHOR.z) < 30) continue;
-    if (Math.hypot(x, z) < 92) continue;
-    const ld = Math.hypot((x - 205) / 1.25, z + 262);
-    if (ld < 84) continue;
-    const s = kind === 'pine' ? 0.9 + w * 0.85 : 1.0 + w * 0.9;
-    out.push({ x, z, s, yaw: w * Math.PI * 2, tint: tints[i % tints.length]! });
+    const gcx = Math.cos(ga) * gr;
+    const gcz = Math.sin(ga) * gr;
+    const members = 4 + Math.floor(gw * 4); // 4–7 trees per grove
+    for (let k = 0; k < members; k++) {
+      const i = g * 9 + k;
+      const u = hash01(seed + i * 3.1);
+      const v = hash01(seed + i * 7.7 + 4);
+      const w = hash01(seed + i * 13.3 + 9);
+      // Clustered offset: tight core with a few outliers.
+      const spread = k === 0 ? 2.5 : 5 + v * 11;
+      const ang2 = u * Math.PI * 2;
+      const x = gcx + Math.cos(ang2) * spread;
+      const z = gcz + Math.sin(ang2) * spread;
+      if (Math.hypot(x - CASTLE_ANCHOR.x, z - CASTLE_ANCHOR.z) < 32) continue;
+      if (Math.hypot(x, z) < 94) continue;
+      const ld = Math.hypot((x - 205) / 1.25, z + 262);
+      if (ld < 86) continue;
+      // Keep trees off the approach road corridor (x≈18–44, z −38…−122).
+      if (x > 8 && x < 58 && z < -30 && z > -135 && Math.abs(x - (30 + z * 0.12)) < 9) continue;
+      const s = kind === 'pine' ? 0.85 + w * 1.05 : 0.95 + w * 1.15;
+      out.push({
+        x, z, s,
+        yaw: w * Math.PI * 2,
+        tint: tints[i % tints.length]!,
+        lean: (hash01(i * 2.9) - 0.5) * 0.12,
+        leanDir: hash01(i * 4.3) * Math.PI * 2,
+      });
+    }
   }
   return out;
 }

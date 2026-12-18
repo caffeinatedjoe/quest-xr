@@ -8,7 +8,7 @@ import * as THREE from '@iwsdk/core';
 import type { InstancedMesh, PerspectiveCamera } from '@iwsdk/core';
 
 export const WIND_STREAK_COUNT = 32;
-export const MOTE_COUNT = 72;
+export const MOTE_COUNT = 150;
 export const WIND_CRUISE_MPS = 5.5;
 
 export type AtmosphereVisual = {
@@ -113,6 +113,8 @@ function makeMoteMaterial(uTime: { value: number }): THREE.MeshBasicMaterial {
           '  transformed.x += sin(uTime * 0.31 + phase) * 0.85;',
           '  transformed.y += sin(uTime * 0.19 + phase * 1.3) * 0.55;',
           '  transformed.z += cos(uTime * 0.27 + phase * 0.7) * 0.85;',
+          // Embers slowly rise and loop through the stadium air.
+          '  transformed.y += (fract(uTime * 0.035 + phase * 0.159) - 0.5) * 3.2;',
           '}',
         ].join('\n'),
       );
@@ -164,12 +166,14 @@ function buildMotes(uTime: { value: number }, sunDir: THREE.Vector3): InstancedM
   const col = new THREE.Color();
   const warm = new THREE.Color(0xffe2a8);
   const gold = new THREE.Color(0xffc878);
+  // Subtle house-colour confetti flecks among the golden dust.
+  const flecks = [0xa31621, 0x2e9e57, 0x4a7de0, 0xe3b505];
   for (let i = 0; i < MOTE_COUNT; i++) {
     const a = hash01(i) * Math.PI * 2;
-    const r = 8 + hash01(i + 2) * 52;
+    const r = 8 + hash01(i + 2) * 58;
     dummy.position.set(
       Math.cos(a) * r * 1.35,
-      1.5 + hash01(i + 4) * 18,
+      1.5 + hash01(i + 4) * 22,
       Math.sin(a) * r * 0.7,
     );
     const sc = 0.45 + hash01(i + 8) * 1.4;
@@ -179,6 +183,7 @@ function buildMotes(uTime: { value: number }, sunDir: THREE.Vector3): InstancedM
     mesh.setMatrixAt(i, dummy.matrix);
     const lit = Math.max(0, sunDir.y) * 0.3 + hash01(i + 17) * 0.7;
     col.copy(gold).lerp(warm, lit);
+    if (hash01(i + 23) > 0.68) col.setHex(flecks[i % flecks.length]!).lerp(warm, 0.35);
     mesh.setColorAt(i, col);
   }
   mesh.instanceMatrix.needsUpdate = true;

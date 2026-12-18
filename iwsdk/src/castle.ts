@@ -8,11 +8,13 @@ import { CASTLE_ANCHOR } from './vista.js';
 import { terrainHeight } from './terrain.js';
 import { pbrMaps } from './textures.js';
 
-const STONE = 0x8a8174;
-const ROCK = 0x6a655c;
-const SLATE = 0x3a4450;
-const SLATE_LIT = 0x6a7380;
-const WINDOW = 0xffc078;
+// Pass 2: higher-albedo warm limestone so the keep catches golden
+// light instead of reading as a black cutout (Pass 1 screenshot 01).
+const STONE = 0xa79b85;
+const ROCK = 0x7d766a;
+const SLATE = 0x46505e;
+const SLATE_LIT = 0x7d8794;
+const WINDOW = 0xffd9a0;
 
 export type CastleVisual = {
   group: Group;
@@ -74,24 +76,27 @@ function bakeLit(
   const nor = geo.attributes.normal as THREE.BufferAttribute;
   const n = pos.count;
   const base = new THREE.Color(hex);
-  const warm = new THREE.Color(0xffd090);
+  const warm = new THREE.Color(0xffe0b0);
   const tmp = new THREE.Color();
   const N = new THREE.Vector3();
   const arr = new Float32Array(n * 3);
   const yRef = opts.yRef ?? CASTLE_ANCHOR.y;
   const yRange = opts.yRange ?? 40;
-  const rim = opts.rim ?? 0.28;
-  const creviceK = opts.crevice ?? 0.55;
+  const rim = opts.rim ?? 0.42;
+  const creviceK = opts.crevice ?? 0.5;
   for (let i = 0; i < n; i++) {
     N.set(nor.getX(i), nor.getY(i), nor.getZ(i)).normalize();
     const ndl = Math.max(0, N.dot(sunDir));
     const y = pos.getY(i);
     const h = Math.max(0, Math.min(1, (y - yRef) / yRange));
     const down = Math.max(0, -N.y);
-    const ao = (0.52 + 0.48 * h) * (1 - down * creviceK);
+    // Brighter AO floor (0.66) + stronger warm key: the pitch-facing
+    // facades must glow sunlit while shadow sides stay cool twilight
+    // blue-grey (the hemisphere light supplies the cool fill).
+    const ao = (0.66 + 0.34 * h) * (1 - down * creviceK);
     tmp.copy(base);
     tmp.lerp(warm, ndl * rim);
-    const s = ao * (0.62 + 0.38 * ndl);
+    const s = ao * (0.72 + 0.28 * ndl);
     arr[i * 3] = tmp.r * s;
     arr[i * 3 + 1] = tmp.g * s;
     arr[i * 3 + 2] = tmp.b * s;
@@ -299,6 +304,12 @@ function turret(
 }
 
 export function buildCastle(scene: Scene, sunDir: THREE.Vector3): CastleVisual {
+  // Facade key light for the baked vertex colours: the real sun sits
+  // behind the castle from the stadium's view (Pass 1 silhouette), so
+  // the bake keys warm light onto the pitch-facing south-west facades
+  // (the faces the player actually sees) while the live directional +
+  // hemisphere still give cool twilight fill on the shadow sides.
+  sunDir = new THREE.Vector3(-0.48, 0.42, 0.77).normalize();
   const ax = CASTLE_ANCHOR.x;
   const az = CASTLE_ANCHOR.z;
   const top = 33;
@@ -315,38 +326,71 @@ export function buildCastle(scene: Scene, sunDir: THREE.Vector3): CastleVisual {
   stone.push(varyRock(bakeLit(cragPedestal(ax + 36, az - 14, -16, 18, 18, 15, 2.6, 14, 1.4, 0.22), ROCK, sunDir, rockOpts), 2.6));
   stone.push(varyRock(bakeLit(cragPedestal(ax - 6, az + 58, -12, 14, 20, 13, 6.1, 14, 1.35, 0.25), ROCK, sunDir, rockOpts), 6.1));
 
-  // Arched viaduct from the valley up to the gate (pitch side, −X).
-  const vx0 = ax - 36;
-  const vz0 = az + 52;
-  const vx1 = ax - 10;
-  const vz1 = az + 14;
-  const spans = 4;
-  for (let i = 0; i < spans; i++) {
-    const t = i / (spans - 1);
-    const x = vx0 + (vx1 - vx0) * t;
-    const z = vz0 + (vz1 - vz0) * t;
-    const yTop = 8 + t * (top - 10);
-    const pierH = yTop - 1;
-    // Piers extend below local terrainHeight() — grounded, never floating.
-    const pierBase = Math.min(-2, terrainHeight(x, z) - 3);
-    stone.push(bakeLit(box(3.2, pierH - pierBase, 4.2, x, (pierH + pierBase) / 2, z, 0, 0.32, 0), STONE, sunDir, { yRef: 0, yRange: top, rim: 0.24 }));
-    const archR = 4.4;
-    stone.push(bakeLit(
-      xform(new THREE.TorusGeometry(archR, 0.85, 6, 10, Math.PI), x + 4.2, 2.2 + t * 8, z - 3.4, Math.PI / 2, 0.32, 0, 1, 1, 1),
-      STONE, sunDir, { yRef: 0, yRange: top },
+  // Sweeping multi-arch viaduct (Pass 2): a curved stone crossing
+  // sweeping down from the gate across the valley on a quadratic
+  // bezier — segmented deck following the curve, 8 piers each
+  // extending below local terrainHeight() with footing skirts, and
+  // 7 true arch rings whose feet embed in the pier bodies. All merged
+  // into the single stone draw.
+  const vP0 = new THREE.Vector3(ax - 56, 7, az + 68);
+  const vP1 = new THREE.Vector3(ax - 42, 15, az + 36);
+  const vP2 = new THREE.Vector3(ax - 10, top - 1.2, az + 13);
+  const vPts: THREE.Vector3[] = [];
+  for (let i = 0; i <= 8; i++) {
+    const t = i / 8;
+    const u = 1 - t;
+    vPts.push(new THREE.Vector3(
+      u * u * vP0.x + 2 * u * t * vP1.x + t * t * vP2.x,
+      u * u * vP0.y + 2 * u * t * vP1.y + t * t * vP2.y,
+      u * u * vP0.z + 2 * u * t * vP1.z + t * t * vP2.z,
     ));
   }
-  const deckLen = Math.hypot(vx1 - vx0, vz1 - vz0) + 8;
-  const deckYaw = Math.atan2(vx1 - vx0, vz1 - vz0);
-  stone.push(bakeLit(
-    box(5.4, 1.2, deckLen, (vx0 + vx1) / 2, 14, (vz0 + vz1) / 2, 0.18, deckYaw, 0),
-    STONE, sunDir, { yRef: 0, yRange: top },
-  ));
-  // Parapet along the deck.
-  stone.push(bakeLit(
-    box(0.7, 1.6, deckLen * 0.92, (vx0 + vx1) / 2 - 2.2, 16, (vz0 + vz1) / 2, 0.18, deckYaw, 0),
-    STONE, sunDir, { yRef: 0, yRange: top },
-  ));
+  const segBox = (
+    a: THREE.Vector3, b: THREE.Vector3, w: number, h: number,
+  ): THREE.BufferGeometry => {
+    const len = a.distanceTo(b) + 0.9;
+    const g = new THREE.BoxGeometry(w, h, len);
+    const dummy = new THREE.Object3D();
+    dummy.position.copy(a).lerp(b, 0.5);
+    dummy.lookAt(b);
+    g.applyMatrix4(dummy.matrix);
+    return bakeLit(g, STONE, sunDir, { yRef: 0, yRange: top, rim: 0.34 });
+  };
+  for (let i = 0; i < 8; i++) {
+    const p = vPts[i]!;
+    const pn = vPts[i + 1]!;
+    const yaw = Math.atan2(pn.x - p.x, pn.z - p.z);
+    const pierTop = p.y - 0.65;
+    // Piers extend below local terrainHeight() — grounded, never floating.
+    const pierBase = Math.min(-2, terrainHeight(p.x, p.z) - 4);
+    stone.push(bakeLit(box(3.4, pierTop - pierBase, 4.8, p.x, (pierTop + pierBase) / 2, p.z, 0, yaw, 0), STONE, sunDir, { yRef: 0, yRange: top, rim: 0.3 }));
+    stone.push(bakeLit(box(5.2, 1.8, 6.6, p.x, pierBase + 0.9, p.z, 0, yaw, 0), STONE, sunDir, { yRef: 0, yRange: 14, rim: 0.18 }));
+    // Deck segment + both parapets following the curve/rise.
+    stone.push(segBox(p, pn, 5.6, 1.3));
+    const dx = pn.x - p.x;
+    const dz = pn.z - p.z;
+    const dl = Math.hypot(dx, dz) || 1;
+    const perpX = -dz / dl;
+    const perpZ = dx / dl;
+    for (const sgn of [-1, 1] as const) {
+      stone.push(segBox(
+        new THREE.Vector3(p.x + perpX * 2.5 * sgn, p.y + 1.35, p.z + perpZ * 2.5 * sgn),
+        new THREE.Vector3(pn.x + perpX * 2.5 * sgn, pn.y + 1.35, pn.z + perpZ * 2.5 * sgn),
+        0.7, 1.5,
+      ));
+    }
+    // Arch ring between this pier and the next.
+    if (i < 7) {
+      const span = p.distanceTo(pn);
+      const archR = span / 2 - 0.4;
+      const midY = (p.y + pn.y) / 2;
+      const theta = Math.atan2(dx, dz);
+      stone.push(bakeLit(
+        xform(new THREE.TorusGeometry(archR, 0.8, 6, 12, Math.PI), (p.x + pn.x) / 2, midY - 0.65 - archR + 0.5, (p.z + pn.z) / 2, 0, theta - Math.PI / 2, 0, 1, 1, 1),
+        STONE, sunDir, { yRef: 0, yRange: top, rim: 0.3 },
+      ));
+    }
+  }
 
   // Curtain walls + battlements on the plateau.
   stone.push(...battlements(ax + 2, top, az + 16, 38, true, 11).map((g) => bakeLit(g, STONE, sunDir, { yRef: top, yRange: 10 })));
@@ -373,13 +417,14 @@ export function buildCastle(scene: Scene, sunDir: THREE.Vector3): CastleVisual {
   stone.push(bakeLit(box(0.8, 8, 12.4, hx + 11, top + 15.2, hz, 0, 0, -0.55), STONE, sunDir, { yRef: top, yRange: 22 }));
   // Ridge + finial.
   roofs.push(bakeLit(box(23.6, 0.45, 0.55, hx, top + 19.4, hz), SLATE_LIT, sunDir, { yRef: top + 12, yRange: 10 }));
-  // Tall lancet row on the pitch facade (+Z).
+  // Tall lancet row on the pitch facade (+Z) — enlarged in Pass 2 so
+  // the amber glass reads from the stadium 180 m away.
   for (let i = -3; i <= 3; i++) {
-    windows.push(box(1.15, 3.4, 0.22, hx + i * 2.6, top + 6.2, hz + 6.12));
-    windows.push(box(0.85, 1.7, 0.18, hx + i * 2.6, top + 10.6, hz + 6.12));
+    windows.push(box(1.3, 3.9, 0.22, hx + i * 2.6, top + 6.2, hz + 6.12));
+    windows.push(box(0.95, 1.9, 0.18, hx + i * 2.6, top + 10.8, hz + 6.12));
   }
   // Rose / great window.
-  windows.push(cyl(1.8, 1.8, 0.3, 10, hx, top + 13.4, hz + 6.15, 0));
+  windows.push(cyl(2.1, 2.1, 0.3, 10, hx, top + 13.4, hz + 6.15, 0));
 
   // Astronomy tower (tallest round keep, +X).
   const atx = ax + 16;
@@ -462,6 +507,37 @@ export function buildCastle(scene: Scene, sunDir: THREE.Vector3): CastleVisual {
     turret(stone, roofs, windows, bx, bz, top, 9, 1.7, sunDir);
   }
 
+  // Pass 2 masonry enrichment (merged into the same 3 draws):
+  // stepped side buttresses on the Great Hall gable ends, stone
+  // chimneys with caps on the hall/keep/chapel roofs, extra lit
+  // windows on the keep west face and bell-tower west face, and
+  // slate spirelets + gold balls crowning the gatehouse corners.
+  for (const sgn of [-1, 1] as const) {
+    for (const oz of [-3.4, 0, 3.4]) {
+      stone.push(bakeLit(box(2.2, 10.5, 1.5, hx + sgn * 11.6, top + 5.2, hz + oz), STONE, sunDir, { yRef: top, yRange: 18, rim: 0.34 }));
+      stone.push(bakeLit(box(2.8, 2.6, 2.0, hx + sgn * 11.8, top + 1.2, hz + oz), STONE, sunDir, { yRef: top, yRange: 10 }));
+      stone.push(bakeLit(box(1.6, 3.4, 1.5, hx + sgn * 11.4, top + 12.2, hz + oz, 0, 0, sgn * 0.42), STONE, sunDir, { yRef: top, yRange: 18 }));
+    }
+  }
+  const chimney = (cx: number, cy: number, cz: number) => {
+    stone.push(bakeLit(box(1.5, 3.6, 1.5, cx, cy, cz), STONE, sunDir, { yRef: top, yRange: 22 }));
+    roofs.push(bakeLit(box(1.9, 0.5, 1.9, cx, cy + 2.0, cz), SLATE, sunDir, { yRef: top, yRange: 22 }));
+  };
+  chimney(hx - 7.5, top + 19.6, hz);
+  chimney(hx + 8, top + 19.6, hz);
+  chimney(ax + 8, top + 18.6, az - 8);
+  chimney(btx - 8, top + 13.2, btz + 4);
+  for (let lvl = 0; lvl < 3; lvl++) {
+    windows.push(box(0.2, 1.9, 1.0, ax + 1.9, top + 5 + lvl * 4.4, az - 8 - 2.5 + lvl * 0.1));
+    windows.push(box(0.2, 1.9, 1.0, ax + 1.9, top + 6.2 + lvl * 4.4, az - 8 + 2.5));
+    windows.push(box(0.2, 1.9, 1.0, btx - 3.75, top + 7 + lvl * 6.4, btz - 1.6));
+    windows.push(box(0.2, 1.9, 1.0, btx - 3.75, top + 7 + lvl * 6.4, btz + 1.6));
+  }
+  for (const [gx, gz] of [[ax - 12.6, az + 15.8], [ax - 3.4, az + 15.8], [ax - 12.6, az + 8.2], [ax - 3.4, az + 8.2]] as [number, number][]) {
+    roofs.push(bakeLit(cone(1.15, 3.4, 6, gx, top + 13.8, gz), SLATE, sunDir, { yRef: top + 12, yRange: 10, rim: 0.3 }));
+    stone.push(bakeLit(cyl(0.16, 0.16, 1.1, 5, gx, top + 15.9, gz), 0xc9a24a, sunDir, { yRef: top + 12, yRange: 10, rim: 0.5 }));
+  }
+
   const stoneGeo = mergeParts(stone);
   const roofGeo = mergeParts(roofs);
   const windowGeo = mergeParts(windows);
@@ -473,10 +549,15 @@ export function buildCastle(scene: Scene, sunDir: THREE.Vector3): CastleVisual {
     stoneGeo,
     new THREE.MeshStandardMaterial({
       ...stonePbr,
+      // Warm limestone tint over the stone albedo + stronger env so
+      // sunlit faces glow golden-hour warm (never the Pass 1 cutout).
+      color: 0xd6c4a2,
       roughness: 1,
       metalness: 0.02,
       vertexColors: true,
-      envMapIntensity: 0.25,
+      envMapIntensity: 0.7,
+      emissive: 0x2a1c0e,
+      emissiveIntensity: 1,
     }),
   );
   const slatePbr = pbrMaps('slate', 3);
@@ -484,11 +565,11 @@ export function buildCastle(scene: Scene, sunDir: THREE.Vector3): CastleVisual {
     roofGeo,
     new THREE.MeshStandardMaterial({
       ...slatePbr,
-      color: 0xb8c0cc,
+      color: 0xc4ceda,
       roughness: 1,
       metalness: 0.04,
       vertexColors: true,
-      envMapIntensity: 0.35,
+      envMapIntensity: 0.5,
     }),
   );
   const windowMesh = new THREE.Mesh(

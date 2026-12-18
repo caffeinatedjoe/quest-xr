@@ -73,7 +73,9 @@ function tintGeo(geo: THREE.BufferGeometry, shade: number): THREE.BufferGeometry
   return g;
 }
 
-// Sitting spectator: tapered robe box + octahedron head. 20 triangles.
+// Sitting spectator: tapered robe box + hooded tetra head. 16
+// triangles (Pass 2 reclaim: tetra hood reads identically at stand
+// distance and saves 20% on ~1200 instances — funds the tower trim).
 // Upper verts (y > 0.52) are the "arms/shoulders" the GPU bobs.
 function spectatorGeometry(): THREE.BufferGeometry {
   const robe = new THREE.BoxGeometry(0.34, 0.68, 0.22);
@@ -86,11 +88,12 @@ function spectatorGeometry(): THREE.BufferGeometry {
     }
   }
   robe.computeVertexNormals();
-  const head = new THREE.OctahedronGeometry(0.105, 0);
-  head.translate(0, 0.78, 0.02);
+  const head = new THREE.TetrahedronGeometry(0.135);
+  head.rotateX(0.5);
+  head.translate(0, 0.76, 0.02);
   return mergeParts([
     tintGeo(robe, 0.92),
-    tintGeo(head, 1.08),
+    tintGeo(head, 1.12),
   ]);
 }
 
