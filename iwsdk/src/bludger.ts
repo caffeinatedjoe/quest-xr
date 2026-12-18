@@ -10,8 +10,9 @@ export const BLUDGER_RADIUS = 0.14;
 export function buildBludger(): Mesh {
   const mat = new THREE.MeshStandardMaterial({
     color: 0x32343a,
-    metalness: 0.9,
-    roughness: 0.28,
+    metalness: 0.96,
+    roughness: 0.2,
+    envMapIntensity: 1.25,
     emissive: 0x0e0e11,
   });
   const ball = new THREE.Mesh(new THREE.SphereGeometry(BLUDGER_RADIUS, 20, 14), mat);

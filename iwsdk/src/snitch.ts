@@ -54,16 +54,19 @@ export function buildSnitch(): { group: Group; trail: Line; burst: Points; updat
     bodyGeo,
     new THREE.MeshStandardMaterial({
       color: 0xe0aa3e,
-      metalness: 0.9,
-      roughness: 0.32,
+      metalness: 1.0,
+      roughness: 0.18,
+      envMapIntensity: 1.5,
       emissive: 0x8a6508,
-      emissiveIntensity: 0.55,
+      emissiveIntensity: 0.32,
     })
   );
   group.add(body);
   const groove = new THREE.Mesh(
     new THREE.TorusGeometry(SNITCH_RADIUS * 0.99, 0.004, 6, 24),
-    new THREE.MeshStandardMaterial({ color: 0x8a6d1f, metalness: 1, roughness: 0.4 })
+    new THREE.MeshStandardMaterial({
+      color: 0x8a6d1f, metalness: 1, roughness: 0.28, envMapIntensity: 1.2,
+    })
   );
   groove.rotation.x = Math.PI / 2;
   groove.scale.set(1, 1, 0.8);

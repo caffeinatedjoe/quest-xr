@@ -34,7 +34,7 @@ const CANVAS_TEXTURES = [
   [1024, 384], // caught panel
   [128, 128], // snitch glow
   [256, 256], // comfort vignette
-  [256, 64], // broom wood grain
+  [512, 128], // broom wood grain (hero ash/mahogany)
 ];
 const textureMemMb = CANVAS_TEXTURES.reduce((a, [w, h]) => a + w * h * 4 * (4 / 3), 0) / 1048576;
 
