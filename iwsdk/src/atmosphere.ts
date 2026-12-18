@@ -167,7 +167,7 @@ function buildMotes(uTime: { value: number }, sunDir: THREE.Vector3): InstancedM
   const warm = new THREE.Color(0xffe2a8);
   const gold = new THREE.Color(0xffc878);
   // Subtle house-colour confetti flecks among the golden dust.
-  const flecks = [0xa31621, 0x2e9e57, 0x4a7de0, 0xe3b505];
+  const flecks = [0x8b1a1a, 0x1a5c38, 0x1b3a6b, 0xe0b020];
   for (let i = 0; i < MOTE_COUNT; i++) {
     const a = hash01(i) * Math.PI * 2;
     const r = 8 + hash01(i + 2) * 58;

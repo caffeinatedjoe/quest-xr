@@ -201,16 +201,16 @@ export function buildTerrain(scene: Scene, sunDir: THREE.Vector3): TerrainVisual
   // deep heather-purple and golden-bracken moor on the mid-slopes,
   // cool charcoal-slate rock on steep/high ground. `warm` is only a
   // subtle golden-hour rim on sun-facing ridges, never a wash.
-  const grass = new THREE.Color(0x3a6128);
-  const meadow = new THREE.Color(0x4a7a30);
-  const valley = new THREE.Color(0x1e3a22);
-  const heather = new THREE.Color(0x5b2f4a);
-  const heatherBrown = new THREE.Color(0x4a3423);
-  const bracken = new THREE.Color(0x8a6a34);
-  const moss = new THREE.Color(0x2a4d24);
-  const rock = new THREE.Color(0x454e57);
-  const rockLight = new THREE.Color(0x656f78);
-  const warm = new THREE.Color(0xa87c44);
+  const grass = new THREE.Color(0x4d7a3c);
+  const meadow = new THREE.Color(0x66984e);
+  const valley = new THREE.Color(0x39543c);
+  const heather = new THREE.Color(0x74466a);
+  const heatherBrown = new THREE.Color(0x6a5138);
+  const bracken = new THREE.Color(0xa88448);
+  const moss = new THREE.Color(0x46683c);
+  const rock = new THREE.Color(0x59616b);
+  const rockLight = new THREE.Color(0x7a848e);
+  const warm = new THREE.Color(0xb08a52);
   const tmp = new THREE.Color();
   const tmp2 = new THREE.Color();
   const N = new THREE.Vector3();
@@ -255,19 +255,19 @@ export function buildTerrain(scene: Scene, sunDir: THREE.Vector3): TerrainVisual
     col[i * 3 + 2] = tmp.b * ao;
   }
   geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
-  const detail = pbrMaps('grass', 110);
+  // Vertex-colour-only terrain (Pass 3 QA fix): the old chain
+  // map × tint × vertex multiplied three dark factors — shaded
+  // slopes fell to charcoal and the warm grass albedo blew sunlit
+  // slopes out to beige sand (plus rough-map specular sparkle).
+  // Baked zone colours + matte roughness 0.96 + low env now read
+  // as lush mossy emerald/olive in sun and readable heather/
+  // slate-green in shade, at every distance.
   const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({
-    // Sage-cool tint counteracts the dry tan cast of the grass albedo
-    // at distance, so mipped detail stays moss-green, not beige.
-    color: 0x86a874,
-    map: detail.map,
-    normalMap: detail.normalMap,
-    normalScale: new THREE.Vector2(0.55, 0.55),
-    roughnessMap: detail.roughnessMap,
-    roughness: 1,
+    color: 0xffffff,
+    roughness: 0.96,
     metalness: 0,
     vertexColors: true,
-    envMapIntensity: 0.18,
+    envMapIntensity: 0.07,
   }));
   mesh.castShadow = false;
   mesh.receiveShadow = false;

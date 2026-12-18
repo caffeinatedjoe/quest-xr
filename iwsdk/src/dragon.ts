@@ -146,12 +146,13 @@ function batWing(side: 1 | -1): THREE.BufferGeometry {
 }
 
 function dragonGeometry(sunDir: THREE.Vector3): THREE.BufferGeometry {
-  const bronze = 0x4a3828;
-  const obsidian = 0x241c18;
-  const horn = 0x5a4c3e;
-  // Warmer membrane so the wings catch sunset between body and sky.
-  const membrane = 0x553a2a;
-  const ridge = 0x3a2c20;
+  const bronze = 0x6b4a2e;
+  const obsidian = 0x33261e;
+  const horn = 0x8a7458;
+  // Warm copper membrane (Pass 3): backlit sunset glow so the wings
+  // read as a dramatic creature, never a black cutout.
+  const membrane = 0x9c6736;
+  const ridge = 0x54402c;
   const parts: THREE.BufferGeometry[] = [];
   const lit = (g: THREE.BufferGeometry, hex: number, r = 0.3) => bake(g, hex, sunDir, r);
 
@@ -190,8 +191,8 @@ function dragonGeometry(sunDir: THREE.Vector3): THREE.BufferGeometry {
   }
   // Bat wings (real geometry, no cards) — strong warm rim so the
   // membranes glow backlit against the sunset.
-  parts.push(lit(batWing(1), membrane, 0.52));
-  parts.push(lit(batWing(-1), membrane, 0.52));
+  parts.push(lit(batWing(1), membrane, 0.72));
+  parts.push(lit(batWing(-1), membrane, 0.72));
   // Wing spars (leading-edge bones).
   parts.push(lit(cyl(0.08, 0.05, 10.2, 5, 5.4, 0.7, 0.2, 0, 0, Math.PI / 2), horn, 0.22));
   parts.push(lit(cyl(0.08, 0.05, 10.2, 5, -5.4, 0.7, 0.2, 0, 0, -Math.PI / 2), horn, 0.22));
@@ -204,10 +205,15 @@ function dragonGeometry(sunDir: THREE.Vector3): THREE.BufferGeometry {
 function makeDragonMaterial(uTime: { value: number }): THREE.MeshStandardMaterial {
   const mat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
-    roughness: 0.52,
-    metalness: 0.48,
+    // Pass 3: less metal (was reading near-black), warmer env lift
+    // and a faint sunset emissive so the silhouette stays dramatic
+    // but never a pure black cutout against the sky.
+    roughness: 0.62,
+    metalness: 0.22,
     vertexColors: true,
-    envMapIntensity: 0.55,
+    envMapIntensity: 0.85,
+    emissive: 0x2e1a08,
+    emissiveIntensity: 0.5,
   });
   mat.onBeforeCompile = (shader) => {
     shader.uniforms['uTime'] = uTime;

@@ -64,53 +64,117 @@ function mergeParts(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
   return out;
 }
 
+const MOSS = new THREE.Color(0x49683a);
+
 function tintGeo(geo: THREE.BufferGeometry, hex: number, shadeY = 0.22): THREE.BufferGeometry {
   const pos = geo.attributes.position as THREE.BufferAttribute;
   const n = pos.count;
   if (!geo.attributes.normal) geo.computeVertexNormals();
   const nor = geo.attributes.normal as THREE.BufferAttribute;
   const c = new THREE.Color(hex);
+  const tmp = new THREE.Color();
   const arr = new Float32Array(n * 3);
   for (let i = 0; i < n; i++) {
     const ny = nor.getY(i);
     const s = 1 - shadeY + shadeY * (ny * 0.5 + 0.5);
-    arr[i * 3] = c.r * s;
-    arr[i * 3 + 1] = c.g * s;
-    arr[i * 3 + 2] = c.b * s;
+    tmp.copy(c).multiplyScalar(s);
+    // Patchy moss speckle (position-hashed so duplicated verts agree):
+    // breaks the flat cone wash into natural spruce-to-moss variation.
+    const hx = Math.sin(pos.getX(i) * 12.9 + pos.getY(i) * 78.2 + pos.getZ(i) * 37.7) * 43758.5453;
+    const h1 = hx - Math.floor(hx);
+    if (h1 > 0.8) tmp.lerp(MOSS, Math.min(0.45, (h1 - 0.8) * 2.2) * s);
+    arr[i * 3] = tmp.r;
+    arr[i * 3 + 1] = tmp.g;
+    arr[i * 3 + 2] = tmp.b;
   }
   geo.setAttribute('color', new THREE.BufferAttribute(arr, 3));
   return geo;
 }
 
-// Open-ended trunks/cones (Pass 2 reclaim): caps are buried inside
-// the tier above, so dropping them halves tree cost with zero visual
-// change at distance — the saving funds ~60 more trees.
+// Irregular bough cone (Pass 3): radial jitter + base droop + centre
+// offset + tilt, so tiers read as organic multi-bough conifers — not
+// smooth stacked Monopoly cones. Same 6 tris as the old plain cone.
+function boughCone(
+  r: number, h: number, y: number, seed: number,
+  ox: number, oz: number, tiltX: number, tiltZ: number, hex: number,
+): THREE.BufferGeometry {
+  const g = new THREE.ConeGeometry(r, h, 5, 1, true);
+  const pos = g.attributes.position as THREE.BufferAttribute;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const yy = pos.getY(i);
+    const z = pos.getZ(i);
+    const rad = Math.hypot(x, z);
+    if (rad > 0.01) {
+      const ang = Math.atan2(z, x);
+      const sc = 1 + 0.17 * Math.sin(ang * 3 + seed) + 0.08 * Math.sin(ang * 5 - seed * 1.7);
+      const t = (yy + h / 2) / h; // 0 base → 1 apex
+      pos.setX(i, x * sc);
+      pos.setZ(i, z * sc);
+      pos.setY(i, yy - (1 - t) * (1 - t) * r * 0.28); // drooping bough edge
+    }
+  }
+  g.rotateX(tiltX);
+  g.rotateZ(tiltZ);
+  g.translate(ox, y, oz);
+  g.computeVertexNormals();
+  return tintGeo(g, hex, 0.34);
+}
+
+// Drooping side bough: small cone whose apex points outward-down
+// from the trunk at a tier base (the skirt that breaks the cone stack).
+function sideBough(r: number, h: number, ang: number, y: number, hex: number): THREE.BufferGeometry {
+  const g = new THREE.ConeGeometry(r, h, 5, 1, true);
+  g.translate(0, h / 2, 0); // base at origin, apex up
+  g.rotateZ(-2.25); // apex now points out-down (+X, −Y)
+  g.rotateY(-ang);
+  g.translate(Math.cos(ang) * r * 0.35, y, Math.sin(ang) * r * 0.35);
+  g.computeVertexNormals();
+  return tintGeo(g, hex, 0.3);
+}
+
+// Natural Forbidden Forest conifers (Pass 3): deep spruce-to-moss
+// palettes, jittered drooping bough tiers with centre offsets and
+// tilts, plus drooping side-bough skirts — replacing the smooth
+// bright-green stacked cones. Open-ended parts only (caps buried in
+// the tier above); still exactly 2 instanced draws for all trees.
 function makePineGeo(): THREE.BufferGeometry {
   const parts: THREE.BufferGeometry[] = [];
-  parts.push(tintGeo(xform(new THREE.CylinderGeometry(0.17, 0.3, 2.8, 6, 1, true), 0, 1.0, 0, 0, 0, 0, 1, 1, 1), 0x4a3218, 0.18));
-  const tiers: [number, number, number, number][] = [
-    [1.9, 2.4, 2.7, 0x1c4a28],
-    [1.45, 2.1, 3.8, 0x245830],
-    [1.0, 1.8, 4.8, 0x2c6640],
-    [0.55, 1.5, 5.7, 0x387048],
+  parts.push(tintGeo(xform(new THREE.CylinderGeometry(0.17, 0.3, 2.8, 5, 1, true), 0, 1.0, 0, 0, 0, 0, 1, 1, 1), 0x4a3218, 0.18));
+  // [radius, height, centreY, colour, seed, ox, oz, tiltX, tiltZ]
+  const tiers: [number, number, number, number, number, number, number, number, number][] = [
+    [1.9, 2.5, 2.7, 0x16281c, 1.3, 0.10, -0.06, 0.05, -0.04],
+    [1.48, 2.15, 3.85, 0x1b3624, 4.1, -0.12, 0.09, -0.06, 0.07],
+    [1.02, 1.85, 4.85, 0x224430, 7.7, 0.07, 0.11, 0.08, 0.03],
+    [0.56, 1.55, 5.75, 0x2b5240, 11.2, -0.04, -0.08, -0.04, -0.06],
   ];
-  for (const [rad, h, y, hex] of tiers) {
-    parts.push(tintGeo(xform(new THREE.ConeGeometry(rad, h, 6, 1, true), 0, y, 0, 0, 0, 0, 1, 1, 1), hex, 0.3));
+  for (const [rad, h, y, hex, seed, ox, oz, tx, tz] of tiers) {
+    parts.push(boughCone(rad, h, y, seed, ox, oz, tx, tz, hex));
   }
+  // Drooping side boughs at the two lowest tiers.
+  parts.push(sideBough(0.85, 1.5, 0.6, 2.1, 0x1b3624));
+  parts.push(sideBough(0.8, 1.4, 2.8, 2.3, 0x16281c));
+  parts.push(sideBough(0.62, 1.2, 4.4, 3.3, 0x224430));
+  parts.push(sideBough(0.58, 1.1, 5.6, 3.5, 0x1b3624));
   return mergeParts(parts);
 }
 
 function makeSpruceGeo(): THREE.BufferGeometry {
   const parts: THREE.BufferGeometry[] = [];
-  parts.push(tintGeo(xform(new THREE.CylinderGeometry(0.13, 0.24, 3.2, 6, 1, true), 0, 1.1, 0, 0, 0, 0, 1, 1, 1), 0x3a2814, 0.18));
-  const tiers: [number, number, number][] = [
-    [1.25, 2.2, 2.9], [1.05, 2.0, 4.0], [0.82, 1.8, 5.0], [0.55, 1.6, 5.95], [0.28, 1.3, 6.8],
+  parts.push(tintGeo(xform(new THREE.CylinderGeometry(0.13, 0.24, 3.2, 5, 1, true), 0, 1.1, 0, 0, 0, 0, 1, 1, 1), 0x3a2814, 0.18));
+  const tiers: [number, number, number, number, number, number, number, number, number][] = [
+    [1.28, 2.3, 2.9, 0x12241a, 2.2, 0.08, 0.05, 0.04, 0.05],
+    [1.06, 2.05, 4.05, 0x18301f, 5.9, -0.07, -0.10, -0.05, -0.04],
+    [0.84, 1.85, 5.05, 0x1f3f2a, 9.4, 0.10, -0.04, 0.06, -0.07],
+    [0.56, 1.65, 6.0, 0x274c34, 13.1, -0.05, 0.07, -0.03, 0.04],
+    [0.29, 1.35, 6.85, 0x2f5a3e, 17.6, 0.03, -0.03, 0.05, 0.02],
   ];
-  const greens = [0x163820, 0x1c4a28, 0x215430, 0x2a6040, 0x33704a];
-  for (let i = 0; i < tiers.length; i++) {
-    const [rad, h, y] = tiers[i]!;
-    parts.push(tintGeo(xform(new THREE.ConeGeometry(rad, h, 6, 1, true), 0, y, 0, 0, 0, 0, 1, 1, 1), greens[i]!, 0.3));
+  for (const [rad, h, y, hex, seed, ox, oz, tx, tz] of tiers) {
+    parts.push(boughCone(rad, h, y, seed, ox, oz, tx, tz, hex));
   }
+  parts.push(sideBough(0.6, 1.2, 1.4, 2.6, 0x18301f));
+  parts.push(sideBough(0.55, 1.1, 3.9, 3.2, 0x1f3f2a));
+  parts.push(sideBough(0.48, 1.0, 5.9, 3.9, 0x18301f));
   return mergeParts(parts);
 }
 
@@ -166,9 +230,11 @@ function treeSpots(kind: 'pine' | 'spruce'): TreeSpot[] {
   const out: TreeSpot[] = [];
   const groves = kind === 'pine' ? 26 : 20;
   const seed = kind === 'pine' ? 17 : 91;
+  // Deep natural tints (Pass 3): instance colour now darkens the
+  // deep-spruce vertex colours instead of bleaching them bright.
   const tints = kind === 'pine'
-    ? [0xe8f0e4, 0xd4e8d0, 0xc8dcc4, 0xf0e8d8, 0xbdd4b4]
-    : [0xd8e8d4, 0xc4dcc8, 0xe4f0dc, 0xc8d4c0, 0xaec8ae];
+    ? [0xd8e2cc, 0xc2d4b8, 0xb4c8ac, 0xe2dcc4, 0xaec4a4]
+    : [0xc8d8c2, 0xb2c4b2, 0xd4e0c8, 0xb8c8b0, 0xa4bca2];
   for (let g = 0; g < groves; g++) {
     const gu = hash01(seed + g * 5.7);
     const gv = hash01(seed + g * 11.3 + 4);
@@ -224,10 +290,10 @@ export function buildVista(scene: Scene, sunDir: THREE.Vector3): VistaVisual {
   const terrain = buildTerrain(scene, sunDir);
   const treeMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
-    roughness: 0.92,
+    roughness: 0.95,
     metalness: 0,
     vertexColors: true,
-    envMapIntensity: 0.18,
+    envMapIntensity: 0.1,
   });
   const pines = plantTrees(makePineGeo(), treeMat, treeSpots('pine'));
   const spruces = plantTrees(makeSpruceGeo(), treeMat, treeSpots('spruce'));
