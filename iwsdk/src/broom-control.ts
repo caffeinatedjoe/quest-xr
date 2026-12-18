@@ -21,21 +21,19 @@
 //   broom behind the torso) is hover. Speed is never negative;
 //   flight velocity is along (rig yaw + body yaw), i.e. the
 //   direction the user is facing, never a stale room-space -Z.
-// - Left/right of the neutral direction is yaw rate; raising /
-//   lowering the grip vs the grab pose (body-local ΔY, not the
-//   3D elevation angle) is pitch. Elevation-of-the-vector made
-//   diving on Quest 2 nearly impossible: a waist/chest grab is
-//   already +25..+50° up, so a modest drop stayed inside the
-//   8° stick deadzone plus climbRate's extra 5°, and lowering
-//   toward the hips both tucks (kills speed, so vy = speed·tan
-//   went to 0) and drops Quest 2 tracking. ΔY is independent of
-//   forward reach. Yaw rate is measured in a STEER FRAME that
-//   does not snap 1:1 to the headset: a look into the turn must
-//   not cancel a held left/right broom (that 1:1 snap kept
-//   yawErr ≈ 0 whenever head and hand moved together). The
-//   steer frame retargets onto the headset only while the broom
-//   stays in front of the gaze, so a whole-body physical turn
-//   still cannot invert into a spin.
+// - Left/right of the neutral direction is yaw rate. Pitch is
+//   the dominant of two commands: (1) rig-local grip Y vs the
+//   grab-time grip Y (NOT grip.y − live pivot.y — looking /
+//   leaning down drops head.y and would eat the hand drop);
+//   (2) on controllers, grip-space −Z pitch vs the grab-time
+//   controller pitch, so pointing the handle at the floor is a
+//   full dive even if the hand barely lowered. Tracked hands
+//   have no stable pointing axis and use (1) only. Yaw rate is
+//   measured in a STEER FRAME that does not snap 1:1 to the
+//   headset: a look into the turn must not cancel a held
+//   left/right broom. The steer frame retargets onto the
+//   headset only while the broom stays in front of the gaze,
+//   so a whole-body physical turn still cannot invert.
 // - In-game turning yaws the XR origin AROUND THE HEAD XZ, so
 //   walking away from the tracking origin cannot swing the player
 //   in an arc.
@@ -116,12 +114,21 @@ export interface BroomControlConfig {
   pitchDeadzoneM: number;
   pitchSaturateM: number;
   // Mapped pitch command at full stick travel (degrees, + = climb).
-  // XR vertical speed uses this angle directly (no second deadzone).
+  // XR vertical speed maps this to a direct vy (no tan, no second
+  // deadzone) so a hover dive is actually fast.
   pitchSaturateDeg: number;
-  // Floor on the speed used for vertical rate so a dive/climb
-  // still happens at hover or while extra-reach is ramping. At
-  // or above this, vy scales with horizontal speed as before.
-  pitchHoverSpeedMps: number;
+  // Controller handle tilt vs grab (degrees). Deadzone covers
+  // Quest 2 grip jitter; saturate is a clear nose-down / nose-up
+  // (straight at the floor is well past saturate). Combined with
+  // the ΔY command by whichever has larger |magnitude|.
+  ctrlPitchDeadzoneDeg: number;
+  ctrlPitchSaturateDeg: number;
+  // Direct |vy| at full dive/climb while hovering (m/s). Scales
+  // linearly up to diveFullSpeedMps at maxSpeedMps. Replaces the
+  // old max(speed, 5)·tan(pitch) floor that bottomed out at
+  // ~3.5 m/s — a crawl in a 26 m stadium.
+  diveHoverSpeedMps: number;
+  diveFullSpeedMps: number;
   // Speed / trigger caps match flight.ts. maxTurnDegPerSec is the
   // XR broom yaw-rate cap (faster than the legacy pointing 70°/s
   // so a held left/right steer is an unmistakable circle).
@@ -152,7 +159,10 @@ export const BROOM_CONTROL_CONFIG: BroomControlConfig = {
   pitchDeadzoneM: 0.03,
   pitchSaturateM: 0.10,
   pitchSaturateDeg: 35,
-  pitchHoverSpeedMps: 5,
+  ctrlPitchDeadzoneDeg: 8,
+  ctrlPitchSaturateDeg: 38,
+  diveHoverSpeedMps: 11,
+  diveFullSpeedMps: 14,
   maxSpeedMps: 14,
   maxTurnDegPerSec: 120,
   triggerBoostMaxMps: 4,
@@ -501,9 +511,17 @@ export interface BroomSession {
   hasNeutral: boolean;
   neutralBody: Vec3Like;
   neutralReachM: number;
+  // Rig-local grip.y captured at grab. Pitch ΔY is grip.y minus
+  // this, never grip.y − live pivot.y: looking/leaning down
+  // drops head.y → pivot.y and would cancel the hand drop.
+  neutralGripY: number;
+  // Controller grip-space −Z elevation (degrees) at grab. Only
+  // set when a controller pitch sample was present on capture.
+  hasCtrlPitch: boolean;
+  neutralCtrlPitchDeg: number;
   releaseLostSec: number;
   yawErrSmooth: number;
-  // Smoothed body-local ΔY vs grab (metres), not an elevation angle.
+  // Smoothed combined pitch command (degrees, already mapped).
   pitchErrSmooth: number;
   errSmoothReady: boolean;
   // Bitmask of hands that started this grab (bit 0 = left, bit 1 =
@@ -525,6 +543,9 @@ export function createBroomSession(): BroomSession {
     hasNeutral: false,
     neutralBody: { x: 0, y: 0, z: 0 },
     neutralReachM: 0,
+    neutralGripY: 0,
+    hasCtrlPitch: false,
+    neutralCtrlPitchDeg: 0,
     releaseLostSec: 0,
     yawErrSmooth: 0,
     pitchErrSmooth: 0,
@@ -546,6 +567,9 @@ export function resetBroomSession(session: BroomSession): void {
   session.neutralBody.y = 0;
   session.neutralBody.z = 0;
   session.neutralReachM = 0;
+  session.neutralGripY = 0;
+  session.hasCtrlPitch = false;
+  session.neutralCtrlPitchDeg = 0;
   session.releaseLostSec = 0;
   session.yawErrSmooth = 0;
   session.pitchErrSmooth = 0;
@@ -555,6 +579,7 @@ export function resetBroomSession(session: BroomSession): void {
 
 export function captureNeutral(
   session: BroomSession, pivot: Vec3Like, grip: Vec3Like,
+  ctrlPitchDeg?: number | null,
 ): void {
   const ox = grip.x - pivot.x;
   const oy = grip.y - pivot.y;
@@ -563,6 +588,14 @@ export function captureNeutral(
   worldOffsetToBody({ x: ox, y: oy, z: oz }, frameYaw, session.neutralBody);
   const reach = Math.hypot(ox, oy, oz);
   session.neutralReachM = isFinite(reach) ? reach : 0;
+  session.neutralGripY = isFinite(grip.y) ? grip.y : 0;
+  if (ctrlPitchDeg != null && isFinite(ctrlPitchDeg)) {
+    session.neutralCtrlPitchDeg = ctrlPitchDeg;
+    session.hasCtrlPitch = true;
+  } else {
+    session.neutralCtrlPitchDeg = 0;
+    session.hasCtrlPitch = false;
+  }
   session.hasNeutral = true;
   session.yawErrSmooth = 0;
   session.pitchErrSmooth = 0;
@@ -635,6 +668,9 @@ export function stepBroomSession(
       session.gripping = false;
       session.hasNeutral = false;
       session.neutralReachM = 0;
+      session.neutralGripY = 0;
+      session.hasCtrlPitch = false;
+      session.neutralCtrlPitchDeg = 0;
       session.gripHandMask = 0;
       session.errSmoothReady = false;
       session.steerYawReady = false;
@@ -648,6 +684,9 @@ export function stepBroomSession(
     session.gripping = false;
     session.hasNeutral = false;
     session.neutralReachM = 0;
+    session.neutralGripY = 0;
+    session.hasCtrlPitch = false;
+    session.neutralCtrlPitchDeg = 0;
   }
   return session;
 }
@@ -704,11 +743,12 @@ export function elevationDeg(dir: Vec3Like): number {
   return Math.asin(clampNum(dir.y / len, -1, 1)) * (180 / Math.PI);
 }
 
-// Pitch command (degrees, positive = climb) from body-local ΔY
-// vs the grab pose: 0 inside pitchDeadzoneM, linear to
+// Pitch command (degrees, positive = climb) from rig-local grip
+// ΔY vs the grab-time grip Y: 0 inside pitchDeadzoneM, linear to
 // ±pitchSaturateDeg at pitchSaturateM. Modest lowering of the
 // hand (well above the hips) saturates dive; the same raise
-// saturates climb. Independent of extra reach / throttle.
+// saturates climb. Independent of extra reach / throttle, and
+// independent of live pivot.y / head.y.
 export function pitchFromDeltaY(
   deltaY: number,
   cfg: BroomControlConfig = BROOM_CONTROL_CONFIG,
@@ -719,6 +759,31 @@ export function pitchFromDeltaY(
   const span = Math.max(1e-6, cfg.pitchSaturateM - cfg.pitchDeadzoneM);
   const t = clampNum((a - cfg.pitchDeadzoneM) / span, 0, 1);
   return Math.sign(deltaY) * cfg.pitchSaturateDeg * t;
+}
+
+// Pitch command from controller handle tilt vs grab (degrees of
+// grip-space −Z elevation offset). 0 inside ctrlPitchDeadzoneDeg,
+// linear to ±pitchSaturateDeg at ctrlPitchSaturateDeg. Pointing
+// the nose at the floor saturates a dive even with zero hand ΔY.
+export function pitchFromCtrlOffset(
+  offsetDeg: number,
+  cfg: BroomControlConfig = BROOM_CONTROL_CONFIG,
+): number {
+  if (!isFinite(offsetDeg)) return 0;
+  const a = Math.abs(offsetDeg);
+  if (a <= cfg.ctrlPitchDeadzoneDeg) return 0;
+  const span = Math.max(1e-6, cfg.ctrlPitchSaturateDeg - cfg.ctrlPitchDeadzoneDeg);
+  const t = clampNum((a - cfg.ctrlPitchDeadzoneDeg) / span, 0, 1);
+  return Math.sign(offsetDeg) * cfg.pitchSaturateDeg * t;
+}
+
+// Combine hand-ΔY and controller-tilt pitch commands: whichever
+// has larger |magnitude| wins, so either input can full-dive
+// alone and they cannot cancel each other when they agree.
+export function dominantPitchDeg(a: number, b: number): number {
+  const aa = isFinite(a) ? a : 0;
+  const bb = isFinite(b) ? b : 0;
+  return Math.abs(aa) >= Math.abs(bb) ? aa : bb;
 }
 
 // Back-compat clamp of a degree offset. XR steering uses
@@ -733,9 +798,10 @@ export function pitchControlDeg(
 }
 
 // Vertical speed (m/s, + = climb) from an already-mapped pitch
-// command. No second angular deadzone — broom-control already
-// applied the metre deadzone. Uses at least pitchHoverSpeedMps
-// so a dive still happens at hover / while speed is ramping.
+// command. Direct mapping: full command is diveHoverSpeedMps at
+// hover, scaling to diveFullSpeedMps at maxSpeedMps. No tan(),
+// no second angular deadzone — a hover dive is ~11 m/s, not the
+// old 5·tan(35°) ≈ 3.5 m/s crawl.
 export function verticalSpeedFromPitch(
   pitchDeg: number,
   speedMps: number,
@@ -747,13 +813,15 @@ export function verticalSpeedFromPitch(
     cfg.pitchSaturateDeg,
   );
   if (pitch === 0) return 0;
+  const n = pitch / Math.max(1e-6, cfg.pitchSaturateDeg);
   const horiz = Math.max(0, isFinite(speedMps) ? speedMps : 0);
-  const spd = Math.max(horiz, cfg.pitchHoverSpeedMps);
-  return spd * Math.tan((pitch * Math.PI) / 180);
+  const t = cfg.maxSpeedMps > 0 ? clampNum(horiz / cfg.maxSpeedMps, 0, 1) : 0;
+  const cap = cfg.diveHoverSpeedMps + (cfg.diveFullSpeedMps - cfg.diveHoverSpeedMps) * t;
+  return n * cap;
 }
 
 // XR flight velocity: horizontal along `forward` at `speedMps`
-// (never reverse), vertical from pitchFromDeltaY's command.
+// (never reverse), vertical from the combined pitch command.
 export function broomFlightVelocity(
   forward: Vec3Like,
   pitchDeg: number,
@@ -775,6 +843,10 @@ export interface BroomControlInput {
   triggerValue: number;
   gripping: boolean;
   dt?: number;
+  // Controller grip-space −Z elevation in degrees (positive =
+  // nose up). Null/omit for tracked hands (no stable pointing
+  // axis). Averaged across active grip controllers by the caller.
+  ctrlPitchDeg?: number | null;
 }
 
 export interface BroomControlResult {
@@ -816,7 +888,18 @@ export function evaluateBroomControl(
     session.steerYawDeg = session.bodyYawDeg;
     session.steerYawReady = true;
   }
-  if (!session.hasNeutral) captureNeutral(session, input.pivot, input.grip);
+  if (!session.hasNeutral) {
+    captureNeutral(session, input.pivot, input.grip, input.ctrlPitchDeg);
+  } else if (
+    !session.hasCtrlPitch &&
+    input.ctrlPitchDeg != null &&
+    isFinite(input.ctrlPitchDeg)
+  ) {
+    // First controller sample after a hand-only capture: record
+    // the current tilt as neutral so we do not instantly dive.
+    session.neutralCtrlPitchDeg = input.ctrlPitchDeg;
+    session.hasCtrlPitch = true;
+  }
   const dx = input.grip.x - input.pivot.x;
   const dy = input.grip.y - input.pivot.y;
   const dz = input.grip.z - input.pivot.z;
@@ -855,23 +938,37 @@ export function evaluateBroomControl(
 
   const steerBody = worldOffsetToBody(offset, session.steerYawDeg);
   const yawErrRaw = wrapDeg(bodyYawOffsetDeg(steerBody) - yawNeutral);
-  // Vertical stick: metres of body-local Y vs the grab pose, not
-  // asin(y/len). Forward extra-reach must not pitch the broom, and
-  // a 6–10 cm drop from a chest grab must already dive.
-  const pitchErrRaw = steerBody.y - session.neutralBody.y;
+  // Vertical stick: rig-local grip Y vs grab-time grip Y, not
+  // (grip.y − live pivot.y) and not asin(y/len). Looking down
+  // must not eat the hand drop. Forward extra-reach must not
+  // pitch the broom. Controller handle tilt (when present) is
+  // mapped the same way and combined by dominant magnitude, so
+  // pitching the nose at the floor dives even with zero ΔY.
+  const handPitch = pitchFromDeltaY(input.grip.y - session.neutralGripY, cfg);
+  let ctrlPitch = 0;
+  if (
+    session.hasCtrlPitch &&
+    input.ctrlPitchDeg != null &&
+    isFinite(input.ctrlPitchDeg)
+  ) {
+    ctrlPitch = pitchFromCtrlOffset(
+      wrapDeg(input.ctrlPitchDeg - session.neutralCtrlPitchDeg), cfg,
+    );
+  }
+  const pitchErrRaw = dominantPitchDeg(handPitch, ctrlPitch);
 
   const smoothed = applyErrorSmoothing(
     session, yawErrRaw, pitchErrRaw, input.dt ?? 0, cfg,
   );
   r.yawErrorDeg = smoothed.yaw;
   r.turnRateDegPerSec = turnRateFromYawError(r.yawErrorDeg, cfg);
-  r.pitchDeg = pitchFromDeltaY(smoothed.pitch, cfg);
+  r.pitchDeg = clampNum(smoothed.pitch, -cfg.pitchSaturateDeg, cfg.pitchSaturateDeg);
   return r;
 }
 
-// Smooth yaw (wrapped degrees) and pitch (linear metres of ΔY)
-// with an explicit dt (72 vs 90 fps). dt <= 0 snaps (keeps older
-// call sites that omit dt bit-identical).
+// Smooth yaw (wrapped degrees) and pitch (linear mapped command
+// degrees) with an explicit dt (72 vs 90 fps). dt <= 0 snaps
+// (keeps older call sites that omit dt bit-identical).
 export function applyErrorSmoothing(
   session: BroomSession, yawErrRaw: number, pitchErrRaw: number, dt: number,
   cfg: BroomControlConfig = BROOM_CONTROL_CONFIG,

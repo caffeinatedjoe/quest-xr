@@ -71,6 +71,7 @@ import {
   createOneEuro3,
   resetOneEuro3,
   stepGripLocalHold,
+  elevationDeg,
 } from './broom-control.js';
 import type { BroomControlResult, BroomSession } from './broom-control.js';
 import { classifyHandGesture, createGestureDebouncer } from './hand-gesture.js';
@@ -579,6 +580,27 @@ export class QuidditchSystem extends createSystem({}) {
     return pad?.getButtonValue(InputComponent.Trigger) ?? 0;
   }
 
+  // Grip-space −Z elevation of the active controller(s), in
+  // degrees (positive = nose up). Tracked hands have no stable
+  // pointing axis and return null so pitch stays on ΔY. Two
+  // squeezed controllers average. Writes tmpQuat / tmpDir.
+  private sampleControllerPitchDeg(
+    leftUse: boolean, rightUse: boolean, handModeNow: boolean[],
+  ): number | null {
+    let sum = 0;
+    let n = 0;
+    for (let i = 0; i < 2; i++) {
+      const use = i === 0 ? leftUse : rightUse;
+      if (!use || handModeNow[i]) continue;
+      const grip = this.rig.gripSpaces[this.side(i)];
+      grip.getWorldQuaternion(this.tmpQuat);
+      this.tmpDir.set(0, 0, -1).applyQuaternion(this.tmpQuat);
+      sum += elevationDeg(this.tmpDir);
+      n++;
+    }
+    return n > 0 ? sum / n : null;
+  }
+
   // Refresh tracked-hand joints (world) from the IWSDK hand adapter's
   // jointTransforms (poses relative to the grip space).
   private refreshHandJoints(i: number): boolean {
@@ -952,6 +974,9 @@ export class QuidditchSystem extends createSystem({}) {
           trig = Math.max(trig, this.triggerValue(i));
         }
       }
+      const ctrlPitchDeg = this.sampleControllerPitchDeg(
+        leftUse, rightUse, handModeNow,
+      );
       const ctl = evaluateBroomControl(
         {
           pivot: this.pivotSmoothV,
@@ -960,6 +985,7 @@ export class QuidditchSystem extends createSystem({}) {
           triggerValue: trig,
           gripping: this.heldGrip,
           dt,
+          ctrlPitchDeg,
         },
         BROOM_CONTROL_CONFIG,
         this.controlOut,
@@ -1041,9 +1067,10 @@ export class QuidditchSystem extends createSystem({}) {
         this.rig.position.x = this.tmpPivot.x;
         this.rig.position.z = this.tmpPivot.z;
       }
-      // XR pitch is grab-relative ΔY (already mapped, no second
-      // deadzone, hover-dive floor). Desktop mouse/keys still use
-      // flight.ts climbRate so WASD/arrow pitch is unchanged.
+      // XR pitch is grab-relative ΔY + controller tilt (already
+      // mapped, no second deadzone, fast hover dive). Desktop
+      // mouse/keys still use flight.ts climbRate so WASD/arrow
+      // pitch is unchanged.
       if (presenting) {
         broomFlightVelocity(
           this.plainFwd, pitchInput, this.speedSmooth,
