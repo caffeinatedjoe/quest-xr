@@ -206,37 +206,33 @@ function dirFromYawPitch(yawDeg, pitchDeg = 0, len = 0.6) {
   check("extra reach inside deadzone -> hover", smallReach.speedMps === 0, r3(smallReach.extraReachM));
 }
 
-// --- Head turn alone does not steer ---
+// --- Headset-tied frame while grabbing: body yaw follows head ---
 {
   const grip = dirFromYawPitch(10, 0, 0.55);
   const session = grabAt(grip, { headYawDeg: 0, flightYawDeg: 0 });
-  // Player looks 40° right: head yaw changes, flight yaw does not,
-  // grip stays put, pivot is still computed from body forward.
+  // One-frame 5° glance with still hands stays inside the yaw
+  // deadzone (headset jitter / a tiny look).
   C.stepBroomSession(session, {
-    gripping: true, headYawDeg: 40, flightYawDeg: 0, dt,
+    gripping: true, headYawDeg: 5, flightYawDeg: 0, dt,
   });
-  const looked = evaluate(session, grip);
-  check("head turn alone does not change body yaw", near(session.bodyYawDeg, 0, 1e-9), r3(session.bodyYawDeg));
-  check("head turn alone does not steer", looked.turnRateDegPerSec === 0 && near(looked.yawErrorDeg, 0, 1e-6), r3(looked.yawErrorDeg));
-  check("head turn alone does not add speed", looked.speedMps === 0);
+  const glanced = evaluate(session, grip);
+  check("while grabbing, body yaw snaps to headset yaw", near(session.bodyYawDeg, 5, 1e-9), r3(session.bodyYawDeg));
+  check("tiny still-hands glance stays inside yaw deadzone", glanced.turnRateDegPerSec === 0, r3(glanced.yawErrorDeg));
+  check("tiny glance does not add speed", glanced.speedMps === 0);
 }
 
-// --- Flight yaw advances body yaw so a held offset does not cancel ---
+// --- In-game yaw of the origin does not feed back into the stick ---
 {
   const grip0 = dirFromYawPitch(0, 0, 0.55);
   const session = grabAt(grip0);
-  // Rig has yawed 30° right; the physical hand rotated with the origin
-  // so the world pivot→grip is now 30° right of world -Z.
-  const pivotTurned = { x: 0, y: 0.8, z: 0 };
-  const gripTurned = dirFromYawPitch(30, 0, 0.55);
+  // In-game turn yaws the XR origin. Hands and headset are children
+  // of that origin, so rig-local grip and head yaw do not change.
   C.stepBroomSession(session, {
-    gripping: true, headYawDeg: 30, flightYawDeg: 30, dt,
+    gripping: true, headYawDeg: 0, flightYawDeg: 30, dt,
   });
-  const held = C.evaluateBroomControl({
-    pivot: pivotTurned, grip: gripTurned, session, triggerValue: 0, gripping: true,
-  });
-  check("flight yaw updates body yaw", near(session.bodyYawDeg, 30, 1e-6), r3(session.bodyYawDeg));
-  check("hand that rotated with the rig stays at grab pose (no feedback)", held.turnRateDegPerSec === 0 && near(held.yawErrorDeg, 0, 1e-6), r3(held.yawErrorDeg));
+  const held = evaluate(session, grip0);
+  check("in-game yaw does not change headset-relative body yaw", near(session.bodyYawDeg, 0, 1e-6), r3(session.bodyYawDeg));
+  check("local grip unchanged after in-game yaw -> no steer", held.turnRateDegPerSec === 0 && near(held.yawErrorDeg, 0, 1e-6), r3(held.yawErrorDeg));
 }
 
 // --- Idle body yaw eases toward head, does not snap ---
@@ -437,6 +433,167 @@ function dirFromYawPitch(yawDeg, pitchDeg = 0, len = 0.6) {
   check("mask ignores a late right hand", locked.left === true && locked.right === false);
   const mid = C.gripPointFromHands(L, R, locked.left, locked.right);
   check("masked both-hands still uses the original wrist", near(mid.x, -0.4));
+}
+
+// --- Physical walking: crotch pivot stays under the head ---
+{
+  const bodyFwd = { x: 0, y: 0, z: -1 };
+  const atOrigin = C.computePivot({ x: 0, y: 1.65, z: 0 }, bodyFwd, 0);
+  const walked = C.computePivot({ x: 1.2, y: 1.65, z: -0.8 }, bodyFwd, 0);
+  check("walked pivot follows head X", near(walked.x, 1.2) && !near(walked.x, atOrigin.x), r3(walked.x));
+  check("walked pivot follows head Z (plus back-offset)", near(walked.z, -0.8 + 0.06), r3(walked.z));
+  check("walked pivot stays at crotch height", near(walked.y, atOrigin.y), r3(walked.y));
+}
+
+// --- Physical walking + in-game turn: yaw around the HEAD, not origin ---
+{
+  const headLocal = { x: 1.5, y: 1.65, z: -0.6 };
+  const rigPos = { x: 10, y: 4, z: -3 };
+  const rigYaw = 0.3;
+  const head0 = C.rigLocalToWorld(headLocal, rigPos, rigYaw);
+  const naivePos = { x: 10, y: 4, z: -3 };
+  const naiveYaw = rigYaw + Math.PI / 2;
+  const naiveHead = C.rigLocalToWorld(headLocal, naivePos, naiveYaw);
+  const swung = Math.hypot(naiveHead.x - head0.x, naiveHead.z - head0.z);
+  check("yawing the origin without compensation swings a walked-away head", swung > 1.0, r3(swung));
+
+  const outPos = { x: 0, y: 0, z: 0 };
+  const newYaw = C.yawRigAroundHead(rigPos, rigYaw, headLocal, Math.PI / 2, outPos);
+  const head1 = C.rigLocalToWorld(headLocal, outPos, newYaw);
+  check("yaw around head keeps head world XZ still (90 deg)", near(head1.x, head0.x, 1e-9) && near(head1.z, head0.z, 1e-9), JSON.stringify({ x: r3(head1.x), z: r3(head1.z) }));
+  check("yaw around head does not change origin Y", near(outPos.y, rigPos.y), r3(outPos.y));
+  const out180 = { x: 0, y: 0, z: 0 };
+  const yaw180 = C.yawRigAroundHead(rigPos, rigYaw, headLocal, Math.PI, out180);
+  const head180 = C.rigLocalToWorld(headLocal, out180, yaw180);
+  check("yaw around head keeps head world XZ still (180 deg)", near(head180.x, head0.x, 1e-9) && near(head180.z, head0.z, 1e-9));
+  const pivotLocal = C.computePivot(headLocal, { x: 0, y: 0, z: -1 }, 0);
+  const pivotWorld0 = C.rigLocalToWorld(pivotLocal, rigPos, rigYaw);
+  const pivotWorld1 = C.rigLocalToWorld(pivotLocal, outPos, newYaw);
+  const under = Math.hypot(pivotWorld1.x - head1.x, pivotWorld1.z - head1.z);
+  const under0 = Math.hypot(pivotWorld0.x - head0.x, pivotWorld0.z - head0.z);
+  check("after yaw-around-head, pivot stays under the head", near(under, under0, 1e-9), r3(under));
+}
+
+// --- Physical turning: fly forward relative to the user, never backwards ---
+{
+  check("flight heading at identity is 0 (rig -Z)", near(C.flightHeadingDeg(0, 0), 0));
+  check("physical 180 in the room -> heading 180/-180", Math.abs(Math.abs(C.flightHeadingDeg(0, 180)) - 180) < 1e-9, r3(C.flightHeadingDeg(0, 180)));
+  check("physical 90 in the room -> heading +90", near(C.flightHeadingDeg(0, 90), 90));
+  const fwd0 = C.yawRightToForward(C.flightHeadingDeg(0, 0));
+  const fwd180 = C.yawRightToForward(C.flightHeadingDeg(0, 180));
+  const fwd90 = C.yawRightToForward(C.flightHeadingDeg(0, 90));
+  check("facing 0 flies along -Z", near(fwd0.x, 0) && near(fwd0.z, -1));
+  check("facing 180 flies along +Z (not backwards along -Z)", near(fwd180.x, 0, 1e-9) && fwd180.z > 0.99, JSON.stringify(fwd180));
+  check("facing 90 flies along +X", near(fwd90.x, 1, 1e-9) && near(fwd90.z, 0, 1e-9), JSON.stringify(fwd90));
+  check("facing 180 is opposite of facing 0", near(fwd180.x, -fwd0.x, 1e-9) && near(fwd180.z, -fwd0.z, 1e-9));
+}
+
+function physicalFrontGrip(headYawDeg, reach) {
+  const fwd = C.yawRightToForward(headYawDeg);
+  const head = { x: 0, y: 1.65, z: 0 };
+  const p = C.computePivot(head, fwd, 0);
+  return {
+    pivot: p,
+    grip: { x: p.x + fwd.x * reach, y: p.y, z: p.z + fwd.z * reach },
+    fwd,
+  };
+}
+
+{
+  // Grab while already facing 180° in the room, then push farther.
+  const grabPose = physicalFrontGrip(180, 0.55);
+  const session = C.createBroomSession();
+  C.stepBroomSession(session, {
+    gripping: true, headYawDeg: 180, flightYawDeg: 0, dt,
+  });
+  C.evaluateBroomControl({
+    pivot: grabPose.pivot, grip: grabPose.grip, session, triggerValue: 0, gripping: true,
+  });
+  check("grab facing 180: body yaw is headset 180/-180", Math.abs(Math.abs(session.bodyYawDeg) - 180) < 1e-6, r3(session.bodyYawDeg));
+  const still = C.evaluateBroomControl({
+    pivot: grabPose.pivot, grip: grabPose.grip, session, triggerValue: 0, gripping: true,
+  });
+  check("grab facing 180: still hands -> 0 speed/turn/pitch", still.speedMps === 0 && still.turnRateDegPerSec === 0 && still.pitchDeg === 0);
+  const pushed = physicalFrontGrip(180, 0.55 + 0.30);
+  const flying = C.evaluateBroomControl({
+    pivot: pushed.pivot, grip: pushed.grip, session, triggerValue: 0, gripping: true,
+  });
+  check("grab facing 180: extra forward reach -> top speed", flying.speedMps === 14, r3(flying.speedMps));
+  check("grab facing 180: extra reach does not invert into a turn", flying.turnRateDegPerSec === 0, r3(flying.yawErrorDeg));
+  const heading = C.flightHeadingDeg(0, session.bodyYawDeg);
+  const flightFwd = C.yawRightToForward(heading);
+  check("grab facing 180: flight is along +Z (user facing), never -Z", flightFwd.z > 0.99 && Math.abs(flightFwd.x) < 1e-6, JSON.stringify(flightFwd));
+  check("speed is strictly >= 0 after a 180 physical turn", flying.speedMps >= 0);
+}
+
+{
+  // Grab facing 0, then physically turn 90° WITH the hands (whole-body).
+  const grabPose = physicalFrontGrip(0, 0.55);
+  const session = C.createBroomSession();
+  C.stepBroomSession(session, {
+    gripping: true, headYawDeg: 0, flightYawDeg: 0, dt,
+  });
+  C.evaluateBroomControl({
+    pivot: grabPose.pivot, grip: grabPose.grip, session, triggerValue: 0, gripping: true,
+  });
+  const turned = physicalFrontGrip(90, 0.55 + 0.30);
+  C.stepBroomSession(session, {
+    gripping: true, headYawDeg: 90, flightYawDeg: 0, dt,
+  });
+  const flying = C.evaluateBroomControl({
+    pivot: turned.pivot, grip: turned.grip, session, triggerValue: 0, gripping: true,
+  });
+  check("physical 90 turn with hands: body follows headset", near(session.bodyYawDeg, 90, 1e-6), r3(session.bodyYawDeg));
+  check("physical 90 turn with hands: no inverted steer", flying.turnRateDegPerSec === 0, r3(flying.yawErrorDeg));
+  check("physical 90 turn with hands: extra reach still speeds up", flying.speedMps === 14, r3(flying.speedMps));
+  const flightFwd = C.yawRightToForward(C.flightHeadingDeg(0, session.bodyYawDeg));
+  check("physical 90 turn: flies along +X (new facing), not -Z", near(flightFwd.x, 1, 1e-9) && near(flightFwd.z, 0, 1e-9), JSON.stringify(flightFwd));
+}
+
+{
+  // Grab facing 0, then physically turn 180° WITH the hands.
+  const grabPose = physicalFrontGrip(0, 0.50);
+  const session = C.createBroomSession();
+  C.stepBroomSession(session, {
+    gripping: true, headYawDeg: 0, flightYawDeg: 0, dt,
+  });
+  C.evaluateBroomControl({
+    pivot: grabPose.pivot, grip: grabPose.grip, session, triggerValue: 0, gripping: true,
+  });
+  const turned = physicalFrontGrip(180, 0.50 + 0.30);
+  C.stepBroomSession(session, {
+    gripping: true, headYawDeg: 180, flightYawDeg: 0, dt,
+  });
+  const flying = C.evaluateBroomControl({
+    pivot: turned.pivot, grip: turned.grip, session, triggerValue: 0, gripping: true,
+  });
+  check("physical 180 turn with hands: no inverted steer", flying.turnRateDegPerSec === 0, r3(flying.yawErrorDeg));
+  check("physical 180 turn with hands: still forward speed", flying.speedMps === 14 && flying.speedMps >= 0, r3(flying.speedMps));
+  const flightFwd = C.yawRightToForward(C.flightHeadingDeg(0, session.bodyYawDeg));
+  check("physical 180 turn: flies along +Z, never original -Z", flightFwd.z > 0.99, JSON.stringify(flightFwd));
+}
+
+// --- Forward-only: extra reach behind the torso is hover ---
+{
+  const grabGrip = dirFromYawPitch(0, 0, 0.55);
+  const session = grabAt(grabGrip);
+  const behind = dirFromYawPitch(180, 0, 0.85);
+  const back = evaluate(session, behind, { triggerValue: 1 });
+  check("broom swung behind torso -> 0 speed (no reverse, no trigger)", back.speedMps === 0, r3(back.speedMps));
+  check("speedFromExtraReach itself never goes negative", C.speedFromExtraReach(-10, 1) >= 0 && C.speedFromExtraReach(0, -5) >= 0);
+}
+
+// --- Broom look-at points the tip along pivot→grip (not the bristles) ---
+{
+  const grip = { x: 0, y: 1.0, z: -0.55 };
+  const { center, dir } = C.broomPlacement(pivot, grip, { x: 0, y: 0, z: -1 });
+  const target = C.broomTipLookAt(center, dir);
+  const toTarget = { x: target.x - center.x, y: target.y - center.y, z: target.z - center.z };
+  const dot = toTarget.x * dir.x + toTarget.y * dir.y + toTarget.z * dir.z;
+  check("look-at target is along +dir (tip forward)", dot > 0.99, r3(dot));
+  const backward = { x: center.x - dir.x, y: center.y - dir.y, z: center.z - dir.z };
+  const backDot = (backward.x - center.x) * dir.x + (backward.z - center.z) * dir.z;
+  check("the old centre-dir look-at would have been backward", backDot < 0);
 }
 
 console.log("passed " + pass + ", failed " + fail);

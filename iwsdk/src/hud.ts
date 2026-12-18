@@ -11,10 +11,10 @@ export const START_TEXT_LINES = [
   '',
   'Grab the broom: squeeze grip, or make a fist.',
   'Grabbing itself is hover — a still hand does not fly.',
-  'Push your hand farther from your body to speed up.',
-  'Pull back toward the grab pose to slow to a hover.',
-  'Move your hand left or right of the grab pose to turn.',
-  'Raise or lower your hand to climb or dive.',
+  'Reach farther forward to speed up. Never backwards.',
+  'Pull back toward your body to slow to a hover.',
+  'Tip the broom left or right of the grab pose to turn.',
+  'Raise or lower the broom to climb or dive.',
   'Trigger boosts. Let go to coast to a hover.',
   'Catch the snitch with your hand.',
   'Dodge the black Bludgers — a hit only knocks you about.',
@@ -100,7 +100,7 @@ export function createBroomHud(): { mesh: Mesh; update: (timeSec: number, bestSe
     ctx.font = '500 40px system-ui, sans-serif';
     ctx.fillText('Best ' + formatTime(bestSec) + ' s', 256, 158);
     ctx.fillStyle = '#9fd8ff';
-    ctx.fillText(Math.round(speedMps) + ' m/s', 256, 214);
+    ctx.fillText(Math.max(0, Math.round(speedMps)) + ' m/s', 256, 214);
     texture.needsUpdate = true;
   }
   update(0, null, 0);

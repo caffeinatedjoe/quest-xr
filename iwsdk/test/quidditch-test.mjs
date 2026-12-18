@@ -44,6 +44,7 @@ check("pitch saturates at 35: 80 deg == 35 deg", Math.abs(F.climbRate(80, 14) - 
 const v = F.flightVelocity({ x: 0, y: 0, z: -1 }, -25, 10, { x: 0, y: 0, z: 0 });
 check("velocity pointing down: vy < 0", v.y < 0, JSON.stringify(v));
 check("velocity at speed 0: no motion even when pitched", (() => { const o = F.flightVelocity({ x: 0, y: 0, z: -1 }, 30, 0, { x: 1, y: 1, z: 1 }); return o.x === 0 && o.y === 0 && o.z === 0; })());
+check("negative speed is clamped to 0 (no reverse flight)", (() => { const o = F.flightVelocity({ x: 0, y: 0, z: -1 }, 0, -8, { x: 1, y: 1, z: 1 }); return o.x === 0 && o.y === 0 && o.z === 0; })());
 
 // --- Push speed ---
 check("push 0 -> speed 0 (no auto-cruise)", F.pushSpeed(0, 0) === 0, F.pushSpeed(0, 0));

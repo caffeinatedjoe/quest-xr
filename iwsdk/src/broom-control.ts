@@ -3,23 +3,32 @@
 // unit-test this module (test/broom-control-test.mjs).
 //
 // MODEL (see docs/controls.md):
-// - Body pivot: estimated hip point pinned under the head, shifted
-//   slightly back along BODY yaw (not instantaneous head yaw).
+// - Body pivot: estimated hip/crotch point pinned under the CURRENT
+//   head XZ (follows physical walking), shifted slightly back along
+//   the headset-following yaw.
+// - The control frame is tied to the headset, not the room or the
+//   XR-origin -Z. While idle, body yaw eases toward head yaw so a
+//   glance does not yank the parked broom. While grabbing, body yaw
+//   snaps to head yaw: physically turning in the room retargets the
+//   stick with the user and cannot invert into backwards flight.
 // - Grab (fist / squeeze) is a clutch. At the rising edge, the
-//   pivot→hand vector is recorded as the NEUTRAL pose. A still hand
-//   therefore produces zero speed, turn and pitch.
-// - Extra reach beyond the grab distance is the throttle (virtual
-//   joystick along the broom). Pulling back to/inside the grab
-//   distance coasts to a hover. Left/right of the neutral direction
-//   is yaw rate; raising/lowering relative to neutral is pitch.
-// - Offsets are measured in a body yaw that does not snap to the
-//   head: smoothed toward head yaw while idle, frozen at grab, then
-//   advanced by flight yaw so steering does not feed back and a
-//   look-around does not steer.
-// - The broom mesh is still drawn along pivot→grip (visual only).
-//   Pivot, grip and placement are rig-local so the hip stays pinned
-//   under the player while the origin translates and yaws. World-space
-//   smoothing of either point is what made the broom float away.
+//   pivot→hand vector is recorded as the NEUTRAL pose in that
+//   headset frame. A still hand therefore produces zero speed,
+//   turn and pitch.
+// - Extra reach beyond the grab distance is the throttle, but only
+//   in the forward hemisphere of the headset frame (body +Z).
+//   Pulling back to/inside the grab distance (or swinging the
+//   broom behind the torso) is hover. Speed is never negative;
+//   flight velocity is along (rig yaw + body yaw), i.e. the
+//   direction the user is facing, never a stale room-space -Z.
+// - Left/right of the neutral direction is yaw rate; raising /
+//   lowering relative to neutral is pitch.
+// - In-game turning yaws the XR origin AROUND THE HEAD XZ, so
+//   walking away from the tracking origin cannot swing the player
+//   in an arc.
+// - The broom mesh is still drawn along pivot→grip (visual only),
+//   with the tip (-Z) along that vector. Pivot, grip and placement
+//   are rig-local so the hip stays pinned under the player.
 //
 // SIGN CONVENTIONS (same as flight.ts):
 // - Yaw degrees are yawRightFromDir: atan2(dir.x, -dir.z), forward
@@ -261,6 +270,59 @@ export function yawRightToForward(yawDeg: number, out: Vec3Like = { x: 0, y: 0, 
   return out;
 }
 
+// World-space flight heading: rig yawRight + headset-relative body
+// yaw. A user who has physically turned 180° in the room (body yaw
+// 180, rig still 0) therefore flies along +Z — the direction they
+// face — not along a stale origin -Z.
+export function flightHeadingDeg(rigYawRightDeg: number, bodyYawDeg: number): number {
+  return wrapDeg(
+    (isFinite(rigYawRightDeg) ? rigYawRightDeg : 0) +
+    (isFinite(bodyYawDeg) ? bodyYawDeg : 0),
+  );
+}
+
+// Yaw the XR origin about the player's head XZ so room-scale walking
+// does not turn into an orbit around the tracking origin. deltaYawRad
+// is the three.js Y-rotation delta (the same sign game.ts applies to
+// rig.rotation.y). Writes the compensated origin into outPos and
+// returns the new yaw. Head world XZ is unchanged; Y is untouched.
+export function yawRigAroundHead(
+  rigPos: Vec3Like,
+  rigYawRad: number,
+  headLocal: Vec3Like,
+  deltaYawRad: number,
+  outPos: Vec3Like = { x: 0, y: 0, z: 0 },
+): number {
+  const yaw0 = isFinite(rigYawRad) ? rigYawRad : 0;
+  const dy = isFinite(deltaYawRad) ? deltaYawRad : 0;
+  const yaw1 = yaw0 + dy;
+  const rx = rigPos.x, ry = rigPos.y, rz = rigPos.z;
+  const lx = headLocal.x, lz = headLocal.z;
+  const c0 = Math.cos(yaw0), s0 = Math.sin(yaw0);
+  const hx = rx + c0 * lx + s0 * lz;
+  const hz = rz - s0 * lx + c0 * lz;
+  const c1 = Math.cos(yaw1), s1 = Math.sin(yaw1);
+  const ax = rx + c1 * lx + s1 * lz;
+  const az = rz - s1 * lx + c1 * lz;
+  outPos.x = rx + hx - ax;
+  outPos.y = ry;
+  outPos.z = rz + hz - az;
+  return yaw1;
+}
+
+// Object3D.lookAt aims the object's -Z at the target. The broom tip
+// is local -Z, so the look-at point is centre + dir (dir = pivot→grip
+// = toward the tip). Looking at centre − dir pointed the bristles
+// forward and the tip at the hip.
+export function broomTipLookAt(
+  center: Vec3Like, dir: Vec3Like, out: Vec3Like = { x: 0, y: 0, z: 0 },
+): Vec3Like {
+  out.x = center.x + dir.x;
+  out.y = center.y + dir.y;
+  out.z = center.z + dir.z;
+  return out;
+}
+
 // World offset → body-local: +X right, +Y up, +Z forward.
 export function worldOffsetToBody(
   offset: Vec3Like, bodyYawDeg: number, out: Vec3Like = { x: 0, y: 0, z: 0 },
@@ -444,11 +506,19 @@ export function captureNeutral(
   session.errSmoothReady = false;
 }
 
-// Advance body yaw. Head yaw is only followed while idle; while
-// grabbing, body yaw equals grabBodyYaw + (flightYaw − grabFlightYaw).
+// Advance body yaw. The control frame is headset-tied:
+// - Idle: ease toward head yaw so a glance does not yank the parked
+//   broom, but a real torso turn eventually follows.
+// - Grabbing (including the dropout hold): snap to head yaw so a
+//   physical turn in the room cannot leave the stick in a stale
+//   room-space frame (which is what produced backwards flight).
+// In-game yaw is applied to the XR origin, not to this value, so
+// steering does not feed back. flightYawDeg is accepted for call-
+// site compatibility and recorded at grab; it does not drive body
+// yaw (poses are already rig-local).
 // The grab-time pivot→hand vector is captured on the first
 // evaluateBroomControl after the rising edge, once this frame's
-// pivot has been refreshed along the frozen body yaw.
+// pivot has been refreshed along the headset yaw.
 export function stepBroomSession(
   session: BroomSession,
   input: {
@@ -473,25 +543,22 @@ export function stepBroomSession(
   if (wantGrip) {
     session.releaseLostSec = 0;
     if (!wasGripping) {
+      session.bodyYawDeg = wrapDeg(headYaw);
       session.grabBodyYawDeg = session.bodyYawDeg;
       session.grabFlightYawDeg = flightYaw;
       session.gripping = true;
       session.hasNeutral = false;
       session.errSmoothReady = false;
     } else {
-      session.bodyYawDeg = wrapDeg(
-        session.grabBodyYawDeg + wrapDeg(flightYaw - session.grabFlightYawDeg),
-      );
+      session.bodyYawDeg = wrapDeg(headYaw);
       session.gripping = true;
     }
   } else if (wasGripping || session.gripping) {
     session.releaseLostSec += Math.max(0, dt || 0);
     if (session.releaseLostSec < cfg.releaseHoldSec) {
-      // Dropout: keep the grab, keep following flight yaw, do not
+      // Dropout: keep the grab, stay in the headset frame, do not
       // recapture the neutral pose.
-      session.bodyYawDeg = wrapDeg(
-        session.grabBodyYawDeg + wrapDeg(flightYaw - session.grabFlightYawDeg),
-      );
+      session.bodyYawDeg = wrapDeg(headYaw);
       session.gripping = true;
     } else {
       session.bodyYawDeg = smoothAngleDeg(
@@ -626,12 +693,12 @@ export function evaluateBroomControl(
   r.gripping = true;
   r.reachM = isFinite(reach) ? reach : 0;
   r.extraReachM = r.reachM - input.session.neutralReachM;
-  r.speedMps = speedFromExtraReach(r.extraReachM, input.triggerValue, cfg);
   if (!(reach > 1e-4)) {
     r.dir = null;
     r.yawErrorDeg = 0;
     r.turnRateDegPerSec = 0;
     r.pitchDeg = 0;
+    r.speedMps = speedFromExtraReach(r.extraReachM, input.triggerValue, cfg);
     return r;
   }
   if (!r.dir) r.dir = { x: 0, y: 0, z: 0 };
@@ -640,6 +707,13 @@ export function evaluateBroomControl(
   const body = worldOffsetToBody(
     { x: dx, y: dy, z: dz }, input.session.bodyYawDeg,
   );
+  // Forward-only: extra reach behind the torso (body +Z ≤ 0) is
+  // hover, never reverse. Trigger boost is also suppressed so a
+  // broom swung behind the rider cannot shove them "forward" in
+  // the facing direction while the shaft points back.
+  r.speedMps = body.z > 0
+    ? speedFromExtraReach(r.extraReachM, input.triggerValue, cfg)
+    : 0;
   const yawNow = bodyYawOffsetDeg(body);
   const yawNeutral = bodyYawOffsetDeg(input.session.neutralBody);
   const yawErrRaw = wrapDeg(yawNow - yawNeutral);
