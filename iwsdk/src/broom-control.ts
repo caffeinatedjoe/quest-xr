@@ -22,7 +22,13 @@
 //   flight velocity is along (rig yaw + body yaw), i.e. the
 //   direction the user is facing, never a stale room-space -Z.
 // - Left/right of the neutral direction is yaw rate; raising /
-//   lowering relative to neutral is pitch.
+//   lowering relative to neutral is pitch. Yaw rate is measured
+//   in a STEER FRAME that does not snap 1:1 to the headset: a
+//   look into the turn must not cancel a held left/right broom
+//   (that 1:1 snap kept yawErr ≈ 0 whenever head and hand moved
+//   together). The steer frame retargets onto the headset only
+//   while the broom stays in front of the gaze, so a whole-body
+//   physical turn still cannot invert into a spin.
 // - In-game turning yaws the XR origin AROUND THE HEAD XZ, so
 //   walking away from the tracking origin cannot swing the player
 //   in an arc.
@@ -85,17 +91,24 @@ export interface BroomControlConfig {
   // grabReach + reachFullExtraM = full speed. Matches the old
   // SPEED_FULL_PUSH_M so snitch difficulty holds.
   reachFullExtraM: number;
-  // Yaw deadzone/saturation (degrees) on the body-frame heading
+  // Yaw deadzone/saturation (degrees) on the steer-frame heading
   // offset from the grab pose.
   yawDeadzoneDeg: number;
   yawSaturateDeg: number;
+  // While the broom stays this close (degrees) to the headset
+  // forward, the steer frame snaps onto the headset so a physical
+  // turn in the room retargets and cannot invert. Must not be
+  // larger than yawDeadzoneDeg: a deflection that should turn
+  // must not be eaten by a retarget.
+  steerRetargetDeadzoneDeg: number;
   // Pitch deadzone/saturation (degrees) on the elevation offset
   // from the grab pose. flight.ts climbRate applies its own matching
   // deadzone when the result drives vertical velocity.
   pitchDeadzoneDeg: number;
   pitchSaturateDeg: number;
-  // Caps kept in step with flight.ts MAX_SPEED / MAX_TURN_DEG_PER_SEC
-  // / TRIGGER_BOOST_MAX_MPS so snitch difficulty is unchanged.
+  // Speed / trigger caps match flight.ts. maxTurnDegPerSec is the
+  // XR broom yaw-rate cap (faster than the legacy pointing 70°/s
+  // so a held left/right steer is an unmistakable circle).
   maxSpeedMps: number;
   maxTurnDegPerSec: number;
   triggerBoostMaxMps: number;
@@ -117,12 +130,13 @@ export const BROOM_CONTROL_CONFIG: BroomControlConfig = {
   neutralGripReachM: 0.35,
   reachDeadzoneM: 0.06,
   reachFullExtraM: 0.30,
-  yawDeadzoneDeg: 8,
-  yawSaturateDeg: 40,
+  yawDeadzoneDeg: 5,
+  yawSaturateDeg: 32,
+  steerRetargetDeadzoneDeg: 5,
   pitchDeadzoneDeg: 8,
   pitchSaturateDeg: 35,
   maxSpeedMps: 14,
-  maxTurnDegPerSec: 70,
+  maxTurnDegPerSec: 120,
   triggerBoostMaxMps: 4,
 };
 
@@ -310,6 +324,25 @@ export function yawRigAroundHead(
   return yaw1;
 }
 
+// three.js Y-rotation delta for a yawRight turn rate. Positive turn
+// rate = turn right, and three.js Y is CCW, so game.ts applies this
+// (negative for a right turn) to rig.rotation.y via yawRigAroundHead.
+export function inGameYawDeltaRad(turnRateDegPerSec: number, dt: number): number {
+  const rate = isFinite(turnRateDegPerSec) ? turnRateDegPerSec : 0;
+  const step = isFinite(dt) ? dt : 0;
+  return -((rate * Math.PI) / 180) * step;
+}
+
+// Horizontal turn radius (metres) at a given speed and |turn rate|.
+// Larger |turn rate| → tighter circle. Infinite / huge when the rate
+// is essentially zero (no curve).
+export function turnRadiusM(speedMps: number, turnRateDegPerSec: number): number {
+  const spd = Math.abs(isFinite(speedMps) ? speedMps : 0);
+  const omega = Math.abs(isFinite(turnRateDegPerSec) ? turnRateDegPerSec : 0) * (Math.PI / 180);
+  if (!(omega > 1e-6)) return Number.POSITIVE_INFINITY;
+  return spd / omega;
+}
+
 // Object3D.lookAt (NOT Camera/Light) aims local +Z at the target.
 // The broom tip is local -Z and bristles are +Z, so to put the tip
 // along +dir (pivot→grip) the look-at point is centre − dir. Looking
@@ -441,6 +474,12 @@ export interface BroomSession {
   bodyYawDeg: number;
   grabBodyYawDeg: number;
   grabFlightYawDeg: number;
+  // Steer-frame yaw (rig-relative). Frozen while the broom is held
+  // left/right of the gaze so looking into a turn cannot cancel
+  // yaw rate. Snaps onto bodyYawDeg while the broom stays in front
+  // of the headset (physical turn / still hands).
+  steerYawDeg: number;
+  steerYawReady: boolean;
   hasNeutral: boolean;
   neutralBody: Vec3Like;
   neutralReachM: number;
@@ -462,6 +501,8 @@ export function createBroomSession(): BroomSession {
     bodyYawDeg: 0,
     grabBodyYawDeg: 0,
     grabFlightYawDeg: 0,
+    steerYawDeg: 0,
+    steerYawReady: false,
     hasNeutral: false,
     neutralBody: { x: 0, y: 0, z: 0 },
     neutralReachM: 0,
@@ -479,6 +520,8 @@ export function resetBroomSession(session: BroomSession): void {
   session.bodyYawDeg = 0;
   session.grabBodyYawDeg = 0;
   session.grabFlightYawDeg = 0;
+  session.steerYawDeg = 0;
+  session.steerYawReady = false;
   session.hasNeutral = false;
   session.neutralBody.x = 0;
   session.neutralBody.y = 0;
@@ -497,7 +540,8 @@ export function captureNeutral(
   const ox = grip.x - pivot.x;
   const oy = grip.y - pivot.y;
   const oz = grip.z - pivot.z;
-  worldOffsetToBody({ x: ox, y: oy, z: oz }, session.bodyYawDeg, session.neutralBody);
+  const frameYaw = session.steerYawReady ? session.steerYawDeg : session.bodyYawDeg;
+  worldOffsetToBody({ x: ox, y: oy, z: oz }, frameYaw, session.neutralBody);
   const reach = Math.hypot(ox, oy, oz);
   session.neutralReachM = isFinite(reach) ? reach : 0;
   session.hasNeutral = true;
@@ -506,12 +550,15 @@ export function captureNeutral(
   session.errSmoothReady = false;
 }
 
-// Advance body yaw. The control frame is headset-tied:
+// Advance body yaw. The FLIGHT / pivot frame is headset-tied:
 // - Idle: ease toward head yaw so a glance does not yank the parked
 //   broom, but a real torso turn eventually follows.
 // - Grabbing (including the dropout hold): snap to head yaw so a
-//   physical turn in the room cannot leave the stick in a stale
+//   physical turn in the room cannot leave speed/forward in a stale
 //   room-space frame (which is what produced backwards flight).
+// Yaw RATE uses a separate steer frame (see evaluateBroomControl)
+// that does not snap 1:1 with this value — looking into a turn
+// must not cancel a held left/right broom.
 // In-game yaw is applied to the XR origin, not to this value, so
 // steering does not feed back. flightYawDeg is accepted for call-
 // site compatibility and recorded at grab; it does not drive body
@@ -544,6 +591,8 @@ export function stepBroomSession(
     session.releaseLostSec = 0;
     if (!wasGripping) {
       session.bodyYawDeg = wrapDeg(headYaw);
+      session.steerYawDeg = session.bodyYawDeg;
+      session.steerYawReady = true;
       session.grabBodyYawDeg = session.bodyYawDeg;
       session.grabFlightYawDeg = flightYaw;
       session.gripping = true;
@@ -569,11 +618,14 @@ export function stepBroomSession(
       session.neutralReachM = 0;
       session.gripHandMask = 0;
       session.errSmoothReady = false;
+      session.steerYawReady = false;
     }
   } else {
     session.bodyYawDeg = smoothAngleDeg(
       session.bodyYawDeg, headYaw, dt, cfg.bodyYawSmoothTauSec,
     );
+    session.steerYawDeg = session.bodyYawDeg;
+    session.steerYawReady = false;
     session.gripping = false;
     session.hasNeutral = false;
     session.neutralReachM = 0;
@@ -672,7 +724,8 @@ function zeroResult(r: BroomControlResult): BroomControlResult {
 // One control evaluation for a frame. No grip (or grip released)
 // coasts: speed/turn/pitch targets all zero, so the caller's output
 // smoothing eases the broom to a hover. A still hand at the recorded
-// grab pose is also zero. Offsets are body-frame vs the grab vector.
+// grab pose is also zero. Yaw offsets are steer-frame vs the grab
+// vector; speed's rear-hemisphere test is headset-frame.
 export function evaluateBroomControl(
   input: BroomControlInput,
   cfg: BroomControlConfig = BROOM_CONTROL_CONFIG,
@@ -685,14 +738,19 @@ export function evaluateBroomControl(
   if (!input.gripping || !input.grip || !input.pivot) {
     return zeroResult(r);
   }
-  if (!input.session.hasNeutral) captureNeutral(input.session, input.pivot, input.grip);
+  const session = input.session;
+  if (!session.steerYawReady) {
+    session.steerYawDeg = session.bodyYawDeg;
+    session.steerYawReady = true;
+  }
+  if (!session.hasNeutral) captureNeutral(session, input.pivot, input.grip);
   const dx = input.grip.x - input.pivot.x;
   const dy = input.grip.y - input.pivot.y;
   const dz = input.grip.z - input.pivot.z;
   const reach = Math.hypot(dx, dy, dz);
   r.gripping = true;
   r.reachM = isFinite(reach) ? reach : 0;
-  r.extraReachM = r.reachM - input.session.neutralReachM;
+  r.extraReachM = r.reachM - session.neutralReachM;
   if (!(reach > 1e-4)) {
     r.dir = null;
     r.yawErrorDeg = 0;
@@ -704,25 +762,32 @@ export function evaluateBroomControl(
   if (!r.dir) r.dir = { x: 0, y: 0, z: 0 };
   r.dir.x = dx / reach; r.dir.y = dy / reach; r.dir.z = dz / reach;
 
-  const body = worldOffsetToBody(
-    { x: dx, y: dy, z: dz }, input.session.bodyYawDeg,
-  );
-  // Forward-only: extra reach behind the torso (body +Z ≤ 0) is
-  // hover, never reverse. Trigger boost is also suppressed so a
-  // broom swung behind the rider cannot shove them "forward" in
-  // the facing direction while the shaft points back.
-  r.speedMps = body.z > 0
+  const offset = { x: dx, y: dy, z: dz };
+  // Forward-only uses the headset frame (body yaw snaps to the
+  // head): extra reach behind the torso is hover, never reverse.
+  const headBody = worldOffsetToBody(offset, session.bodyYawDeg);
+  r.speedMps = headBody.z > 0
     ? speedFromExtraReach(r.extraReachM, input.triggerValue, cfg)
     : 0;
-  const yawNow = bodyYawOffsetDeg(body);
-  const yawNeutral = bodyYawOffsetDeg(input.session.neutralBody);
-  const yawErrRaw = wrapDeg(yawNow - yawNeutral);
-  const elevNow = elevationDeg(body);
-  const elevNeutral = elevationDeg(input.session.neutralBody);
+
+  const yawNeutral = bodyYawOffsetDeg(session.neutralBody);
+  const yawVsHead = wrapDeg(bodyYawOffsetDeg(headBody) - yawNeutral);
+  // Hands in front of the gaze: this is a physical turn or a still
+  // pose, so the steer frame follows the headset (PR #3). Hands
+  // left/right of the gaze: freeze the steer frame so looking into
+  // the turn cannot drive yawErr back to 0.
+  if (Math.abs(yawVsHead) <= cfg.steerRetargetDeadzoneDeg) {
+    session.steerYawDeg = session.bodyYawDeg;
+  }
+
+  const steerBody = worldOffsetToBody(offset, session.steerYawDeg);
+  const yawErrRaw = wrapDeg(bodyYawOffsetDeg(steerBody) - yawNeutral);
+  const elevNow = elevationDeg(steerBody);
+  const elevNeutral = elevationDeg(session.neutralBody);
   const pitchErrRaw = wrapDeg(elevNow - elevNeutral);
 
   const smoothed = applyErrorSmoothing(
-    input.session, yawErrRaw, pitchErrRaw, input.dt ?? 0, cfg,
+    session, yawErrRaw, pitchErrRaw, input.dt ?? 0, cfg,
   );
   r.yawErrorDeg = smoothed.yaw;
   r.turnRateDegPerSec = turnRateFromYawError(r.yawErrorDeg, cfg);

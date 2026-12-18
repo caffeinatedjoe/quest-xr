@@ -65,6 +65,7 @@ import {
   yawRightToForward,
   flightHeadingDeg,
   yawRigAroundHead,
+  inGameYawDeltaRad,
   broomTipLookAt,
   createOneEuro3,
   resetOneEuro3,
@@ -1022,7 +1023,7 @@ export class QuidditchSystem extends createSystem({}) {
       }
       this.cameraRef.getWorldPosition(this.tmpA);
       this.rig.worldToLocal(this.tmpA);
-      let deltaYaw = -((this.turnSmooth * Math.PI) / 180) * dt;
+      let deltaYaw = inGameYawDeltaRad(this.turnSmooth, dt);
       // Hit wobble: yaw oscillation only — the horizon never rolls.
       if (this.wobbleTimer > 0) {
         this.wobbleTimer -= dt;
@@ -1173,7 +1174,7 @@ export class QuidditchSystem extends createSystem({}) {
     this.blobMat.opacity = Math.max(0.05, 0.32 - this.rig.position.y * 0.01);
 
     const vig =
-      (this.speedSmooth / MAX_SPEED) * 0.55 + (Math.abs(this.turnSmooth) / 70) * 0.4;
+      (this.speedSmooth / MAX_SPEED) * 0.55 + (Math.abs(this.turnSmooth) / BROOM_CONTROL_CONFIG.maxTurnDegPerSec) * 0.4;
     this.vignetteMat.opacity = Math.max(0, Math.min(0.85, vig));
 
     this.updateArrow();

@@ -87,6 +87,24 @@ head XZ. The broom look-at is `centre − dir` so Object3D +Z
 pivot→grip. The blob shadow sits under the head, not the
 tracking origin.
 
+**Round 5 — left/right broom steering on Quest 2.** Round 4's
+headset-tied *flight* frame is kept (Joe: "way better"). The
+remaining miss was that **yaw rate used that same 1:1 head snap**.
+Moving the broom left while looking slightly into the turn (the
+natural motion) kept `yawErr ≈ 0`, so `targetTurn` stayed in the
+deadzone and the player had to physically rotate in the room to
+fly a circle. `rig.rotation.y` *was* wired (`inGameYawDeltaRad` →
+`yawRigAroundHead`); the input was being cancelled, not dropped.
+
+Fixed: flight/pivot still snap to the headset. Yaw rate uses a
+**steer frame** that freezes while the broom is left/right of the
+gaze and only retargets onto the headset while the broom stays in
+front of it (whole-body physical turns still cannot invert).
+Turn mapping is more sensitive (5°/32°/120°/s) so a held
+left/right deflection unmistakably curves the path: farther
+left/right → faster turn → tighter circle. No reverse; walking
+and yaw-around-head are unchanged.
+
 ## Prior art
 
 Grab-relative / clutch-style / virtual-joystick-from-hand-offset
@@ -143,9 +161,10 @@ somewhere when I start”:
 Adopted: fist/squeeze is the gate; the grab-time pivot→hand vector
 is the joystick origin; extra reach is forward-only throttle;
 angular offset is rate-control steering; radial + angular
-deadzones; headset-tied body frame (smoothed idle, snapped while
-grabbing); yaw the origin around the head; no camera roll;
-existing speed vignette.
+deadzones; headset-tied *flight* frame (smoothed idle, snapped
+while grabbing) with a frozen *steer* frame so looking into a
+turn cannot cancel yaw rate; yaw the origin around the head; no
+camera roll; existing speed vignette.
 
 ## Model
 
@@ -157,19 +176,27 @@ estimated:
    head yaw (tau `bodyYawSmoothTauSec`) so a glance does not
    yank the parked broom. While grabbing it **snaps to the
    headset** — Joe's frame "follows the user around." A
-   whole-body turn in the room keeps the stick in front of
-   the rider and cannot invert into backwards flight. In-game
-   turning yaws the origin, not this value, so steering does
-   not feed back. A tiny still-hands glance stays inside
-   `yawDeadzoneDeg`; a held look-around retargets the stick
-   (the frame is the headset, not the room).
-2. **Body pivot** (hip/crotch), in **rig-local**. Below the
+   whole-body turn in the room keeps extra-reach / forward
+   flight in front of the rider and cannot invert into
+   backwards flight. In-game turning yaws the origin, not
+   this value, so steering does not feed back.
+2. **Steer yaw.** Separate from body yaw. Captured at grab
+   (same as the headset). While the broom stays in front of
+   the gaze (`steerRetargetDeadzoneDeg`) it follows body yaw
+   so a physical turn cannot invert the stick. While the
+   broom is held left or right of the gaze it **freezes**, so
+   looking into the turn cannot cancel yaw rate. Holding the
+   broom left (even with a still head, and even while looking
+   slightly that way) continuously yaws the origin around the
+   head XZ; farther left → faster rate → tighter circle.
+   Same for right.
+3. **Body pivot** (hip/crotch), in **rig-local**. Below the
    **current** head XZ at a fraction of head height above the
    origin floor (`floorY` = 0), shifted slightly backward along
    *body* forward. Follows physical walking; never a room-fixed
    point. **Not smoothed** — a low-pass here is what lagged the
    hip in flight.
-3. **Grip point**, in **rig-local**. The gripping
+4. **Grip point**, in **rig-local**. The gripping
    hand/controller (wrist for tracked hands, grip space for
    controllers). The hand that started the grab is locked
    (`gripHandMask`) so a second hand joining, or one dropping for
@@ -179,22 +206,24 @@ estimated:
    `nextGrabLatched`. The local grip is One Euro filtered; a
    missing sample holds the last good local point for
    `releaseHoldSec` instead of feeding a stale world wrist.
-4. **Neutral pose.** Rising edge of the latch: store the current
-   pivot→hand vector in the body frame. That pose is hover. A
+5. **Neutral pose.** Rising edge of the latch: store the current
+   pivot→hand vector in the **steer** frame. That pose is hover. A
    real re-grab records a new neutral; a one-frame dropout does
    **not**.
-5. **Broom mesh** is a **child of the XR origin**, placed along
+6. **Broom mesh** is a **child of the XR origin**, placed along
    pivot→grip in rig-local every frame: shaft through the grip at
    broom-local Z `gripLocalZ`, tip (−Z) along that vector. No
    grip → neutral forward pose pinned at the local hip (also the
    desktop pose). Visual only — it does not drive speed.
-6. **Flight heading** is `wrap(rigYawRight + bodyYaw)`: the
+7. **Flight heading** is `wrap(rigYawRight + bodyYaw)`: the
    direction the user is facing, not origin −Z. Speed is clamped
    ≥ 0. Extra reach with the broom behind the torso (`body.z ≤
    0`) is hover.
-7. **In-game yaw** rotates the origin **around the head XZ**
-   (`yawRigAroundHead`) so walking off the tracking origin
-   cannot produce an orbital swing.
+8. **In-game yaw** rotates the origin **around the head XZ**
+   (`yawRigAroundHead` / `inGameYawDeltaRad`) so walking off
+   the tracking origin cannot produce an orbital swing. A
+   held left/right broom is a continuous yaw *rate* in this
+   sense, not a one-shot heading offset.
 
 ## Formulas
 
@@ -211,12 +240,20 @@ right = +90°; pitch + = climb). `offset = grip − pivot`,
   Otherwise trigger adds `trigger·boost`, clamped to
   `maxSpeedMps`. Flight velocity is along the headset heading,
   never a negative multiple of origin −Z.
-- **Yaw error** `wrap(bodyYaw(offset) − bodyYaw(neutral))`, then
-  exp-smoothed with `yawInputSmoothTauSec` (`1 − exp(−dt/τ)`, same
-  result at 72 and 90 Hz). **Turn rate**: 0 inside
-  `yawDeadzoneDeg`, then linear to `maxTurnDegPerSec` at
-  `yawSaturateDeg`. Left and right of the grab direction give
-  opposite signs.
+- **Yaw error** is measured in the **steer frame**, not the
+  headset-snapped body yaw: `wrap(steerYaw(offset) −
+  steerYaw(neutral))`, then exp-smoothed with
+  `yawInputSmoothTauSec` (`1 − exp(−dt/τ)`, same result at 72
+  and 90 Hz). While `|yaw vs headset − yawNeutral| ≤
+  steerRetargetDeadzoneDeg` the steer frame copies body yaw
+  (physical turn / still hands). Otherwise it freezes, so a
+  look into the turn cannot zero the error. **Turn rate**: 0
+  inside `yawDeadzoneDeg`, then linear to `maxTurnDegPerSec`
+  at `yawSaturateDeg`. Left of the grab direction is a
+  negative rate (left / CCW three.js Y); right is positive.
+  Farther deflection → faster |rate| → tighter
+  `speed / |ω|` circle. Hover (speed 0) still rotates the
+  view.
 - **Pitch:** `wrap(elev(offset) − elev(neutral))`, similarly
   smoothed with `pitchInputSmoothTauSec`; 0 inside
   `pitchDeadzoneDeg`, clamped to ±`pitchSaturateDeg`. Raising the
@@ -271,9 +308,10 @@ than `releaseHoldSec` does.
 | `neutralGripReachM` | 0.35 m | Parked synthetic grip ahead of pivot |
 | `reachDeadzoneM` | 0.06 m | Extra reach that still counts as hover |
 | `reachFullExtraM` | 0.30 m | Extra reach at full 14 m/s |
-| `yawDeadzoneDeg` / `yawSaturateDeg` | 8° / 40° | Turn mapping (Quest 2 hand noise) |
+| `yawDeadzoneDeg` / `yawSaturateDeg` | 5° / 32° | Turn mapping (steer frame; modest left/right is already a real rate) |
+| `steerRetargetDeadzoneDeg` | 5° | Hands this close to headset forward retarget the steer frame (physical turn) |
 | `pitchDeadzoneDeg` / `pitchSaturateDeg` | 8° / 35° | Pitch mapping |
-| `maxSpeedMps` / `maxTurnDegPerSec` | 14 / 70 | Caps (match `flight.ts`) |
+| `maxSpeedMps` / `maxTurnDegPerSec` | 14 / 120 | Speed matches `flight.ts`; XR turn is faster so a held steer is an unmistakable circle |
 | `triggerBoostMaxMps` | 4 | Controller trigger boost on top of extra-reach speed |
 
 The broom is parented to the XR origin and placed from the unsmoothed
@@ -284,6 +322,10 @@ Tune on Quest 2 playtest (Joe): widen `reachDeadzoneM` if a still
 hand creeps forward, lower `reachFullExtraM` if full speed needs
 too much arm, raise `yawInputSmoothTauSec` if the horizon still
 twitches, raise `releaseHoldSec` if dropouts still recapture.
+Raise `maxTurnDegPerSec` (or lower `yawSaturateDeg`) if a held
+left/right still does not feel like a circle; raise
+`steerRetargetDeadzoneDeg` only if physical turns invert the
+stick, never above a deflection that should already be turning.
 
 If you grab with the arm already at full extension you cannot add
 more reach — tuck and re-grab; the new pose is the new hover.
