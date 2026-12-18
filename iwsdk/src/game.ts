@@ -302,7 +302,7 @@ export class QuidditchSystem extends createSystem({}) {
       /* storage unavailable */
     }
 
-    this.pitchVisual = buildPitch(this.sceneRef);
+    this.pitchVisual = buildPitch(this.sceneRef, this.rendererRef);
 
     // Broom + its HUD. Parent to the rig so a local hip placement
     // stays pinned under the player at any translation/yaw; a scene

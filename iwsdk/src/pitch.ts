@@ -47,6 +47,64 @@ function toTexture(c: HTMLCanvasElement): THREE.CanvasTexture {
   return t;
 }
 
+// Compact 256×128 equirect matching the golden-hour sky: twilight
+// zenith, amber horizon, green pitch bounce, warm sun hotspot.
+// Used once to bake a PMREM; the canvas is disposed immediately.
+function makeEnvEquirectCanvas(): HTMLCanvasElement {
+  const w = 256;
+  const h = 128;
+  const [cv, ctx] = canvas(w, h);
+  for (let y = 0; y < h; y++) {
+    const ny = y / (h - 1);
+    let r: number;
+    let g: number;
+    let b: number;
+    if (ny < 0.48) {
+      const t = ny / 0.48;
+      r = 0x1a + (0xf0 - 0x1a) * t;
+      g = 0x27 + (0xb0 - 0x27) * t;
+      b = 0x48 + (0x60 - 0x48) * t;
+    } else if (ny < 0.56) {
+      const t = (ny - 0.48) / 0.08;
+      r = 0xf0 + (0x5a - 0xf0) * t;
+      g = 0xb0 + (0x7a - 0xb0) * t;
+      b = 0x60 + (0x32 - 0x60) * t;
+    } else {
+      const t = (ny - 0.56) / 0.44;
+      r = 0x5a + (0x2c - 0x5a) * t;
+      g = 0x7a + (0x6e - 0x7a) * t;
+      b = 0x32 + (0x2a - 0x32) * t;
+    }
+    ctx.fillStyle = `rgb(${r | 0},${g | 0},${b | 0})`;
+    ctx.fillRect(0, y, w, 1);
+  }
+  const u = Math.atan2(SUN_DIR.z, SUN_DIR.x) / (Math.PI * 2) + 0.5;
+  const v = Math.asin(SUN_DIR.y) / Math.PI + 0.5;
+  const sx = u * w;
+  const sy = (1 - v) * h;
+  const grd = ctx.createRadialGradient(sx, sy, 0, sx, sy, 36);
+  grd.addColorStop(0, 'rgba(255,240,200,1)');
+  grd.addColorStop(0.12, 'rgba(255,200,110,0.95)');
+  grd.addColorStop(0.4, 'rgba(255,150,60,0.4)');
+  grd.addColorStop(1, 'rgba(255,130,40,0)');
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.fillStyle = grd;
+  ctx.fillRect(0, 0, w, h);
+  ctx.globalCompositeOperation = 'source-over';
+  return cv;
+}
+
+function bakeGoldenHourEnvironment(scene: Scene, renderer: THREE.WebGLRenderer): void {
+  const tex = toTexture(makeEnvEquirectCanvas());
+  tex.mapping = THREE.EquirectangularReflectionMapping;
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const rt = pmrem.fromEquirectangular(tex);
+  scene.environment = rt.texture;
+  scene.environmentIntensity = 1.0;
+  tex.dispose();
+  pmrem.dispose();
+}
+
 function makeGrassTexture() {
   const [cv, ctx] = canvas(2048, 768);
   const stripes = 20;
@@ -239,10 +297,12 @@ function makeSkyDome() {
 function buildHoops(scene: Scene): Group {
   const group = new THREE.Group();
   const goldMat = new THREE.MeshStandardMaterial({
-    color: 0xf0c75e, metalness: 0.8, roughness: 0.3, emissive: 0x6b4d08, emissiveIntensity: 0.7,
+    color: 0xf0c75e, metalness: 1.0, roughness: 0.22,
+    envMapIntensity: 1.4, emissive: 0x6b4d08, emissiveIntensity: 0.28,
   });
   const bronzeMat = new THREE.MeshStandardMaterial({
-    color: 0xc09a4a, metalness: 0.65, roughness: 0.42, emissive: 0x3a2800, emissiveIntensity: 0.6,
+    color: 0xc09a4a, metalness: 0.88, roughness: 0.36,
+    envMapIntensity: 1.1, emissive: 0x3a2800, emissiveIntensity: 0.18,
   });
   const ringGeo = new THREE.TorusGeometry(HOOP_DIAMETER / 2, 0.24, 12, 40);
   const poleGeo = new THREE.CylinderGeometry(0.15, 0.26, 1, 12);
@@ -473,7 +533,8 @@ function buildTowers(scene: Scene): { boxes: InstancedMesh; drapes: InstancedMes
   const roofMat = new THREE.MeshStandardMaterial({ color: 0x39414c, roughness: 0.8 });
   const roofs = new THREE.InstancedMesh(roofGeo, roofMat, corners.length);
   const finialMat = new THREE.MeshStandardMaterial({
-    color: 0xe6b84f, metalness: 0.85, roughness: 0.3, emissive: 0x2a1d00,
+    color: 0xe6b84f, metalness: 1.0, roughness: 0.24,
+    envMapIntensity: 1.35, emissive: 0x2a1d00, emissiveIntensity: 0.22,
   });
   const finials = new THREE.InstancedMesh(new THREE.SphereGeometry(0.4, 12, 10), finialMat, corners.length);
   const drapes = new THREE.InstancedMesh(
@@ -607,7 +668,7 @@ export type PitchVisual = {
   update: (time: number) => void;
 };
 
-export function buildPitch(scene: Scene): PitchVisual {
+export function buildPitch(scene: Scene, renderer: THREE.WebGLRenderer): PitchVisual {
   // Warm horizon-matched fog: distant hills and the bowl recede into
   // the same amber haze as the sky (linear color; ACES compresses it).
   scene.fog = new THREE.Fog(0xc4a070, 70, 460);
@@ -620,6 +681,7 @@ export function buildPitch(scene: Scene): PitchVisual {
   scene.add(sun);
 
   scene.add(makeSkyDome());
+  bakeGoldenHourEnvironment(scene, renderer);
 
   const apron = new THREE.Mesh(
     new THREE.CircleGeometry(430, 40),
