@@ -17,7 +17,8 @@ check("config caps: 14 m/s, 120 deg/s turn, boost 4", cfg.maxSpeedMps === 14 && 
 check("config grab-relative extras (deadzone 6 cm, full 30 cm)", cfg.reachDeadzoneM === 0.06 && cfg.reachFullExtraM === 0.30);
 check("config yaw deadzone/sat for unmistakable steer", cfg.yawDeadzoneDeg === 5 && cfg.yawSaturateDeg === 32);
 check("config pitch is modest ΔY (3 cm deadzone, 10 cm saturate)", cfg.pitchDeadzoneM === 0.03 && cfg.pitchSaturateM === 0.10 && cfg.pitchSaturateDeg === 35);
-check("config pitch hover floor lets you dive without full speed", cfg.pitchHoverSpeedMps === 5);
+check("config controller pitch deadzone/sat for handle tilt", cfg.ctrlPitchDeadzoneDeg === 8 && cfg.ctrlPitchSaturateDeg === 38);
+check("config dive speeds are Quidditch-fast, not a 3.5 m/s crawl", cfg.diveHoverSpeedMps === 11 && cfg.diveFullSpeedMps === 14);
 check("config steer retarget is not wider than the yaw deadzone", cfg.steerRetargetDeadzoneDeg <= cfg.yawDeadzoneDeg);
 check("config pivot unsmoothed in local space", cfg.pivotSmoothTauSec === 0);
 check("config release hold covers ~13 frames at 72 Hz", cfg.releaseHoldSec === 0.18);
@@ -96,7 +97,7 @@ function grabAt(grip, extra = {}) {
   // Capture the grab-time vector the same way game.ts does: after
   // the session has frozen body yaw, evaluate once at this pose.
   C.evaluateBroomControl({
-    pivot, grip, session, triggerValue: 0, gripping: true,
+    pivot, grip, session, triggerValue: 0, gripping: true, ...extra,
   });
   return session;
 }
@@ -827,8 +828,100 @@ function integrateHeldYaw(yawOffsetDeg, seconds, extraReachM = 0) {
   check("verticalSpeedFromPitch(0) is 0 even with hover floor", C.verticalSpeedFromPitch(0, 0) === 0 && C.verticalSpeedFromPitch(0, 14) === 0);
   const hoverDive = C.verticalSpeedFromPitch(-35, 0);
   const fullDive = C.verticalSpeedFromPitch(-35, 14);
-  check("full dive at hover uses the 5 m/s floor", near(hoverDive, -5 * Math.tan(35 * Math.PI / 180), 1e-9), r3(hoverDive));
-  check("full dive at 14 m/s scales with speed (stronger than hover)", fullDive < hoverDive && near(fullDive, -14 * Math.tan(35 * Math.PI / 180), 1e-9), r3(fullDive));
+  check("full dive at hover is a fast ~11 m/s, not tan(35°)*5", near(hoverDive, -cfg.diveHoverSpeedMps, 1e-9) && hoverDive <= -8, r3(hoverDive));
+  check("full dive at 14 m/s scales up toward 14 m/s", fullDive < hoverDive && near(fullDive, -cfg.diveFullSpeedMps, 1e-9), r3(fullDive));
+  const oldCrawl = -5 * Math.tan(35 * Math.PI / 180);
+  check("new hover dive is several times the old 3.5 m/s crawl", hoverDive < oldCrawl * 2, `new=${r3(hoverDive)} old=${r3(oldCrawl)}`);
+}
+
+// --- Round 7: controller pitch, locked grip Y, genuinely fast dive ---
+{
+  check("pitchFromCtrlOffset 0 / inside 8° deadzone is 0", C.pitchFromCtrlOffset(0) === 0 && C.pitchFromCtrlOffset(8) === 0 && C.pitchFromCtrlOffset(-8) === 0);
+  check("pitchFromCtrlOffset saturates at ±38° to ±35 command", C.pitchFromCtrlOffset(38) === 35 && C.pitchFromCtrlOffset(-38) === -35);
+  check("pitchFromCtrlOffset 90° down still saturates", C.pitchFromCtrlOffset(-90) === -35);
+  const mid = C.pitchFromCtrlOffset(-20);
+  const t = (20 - 8) / (38 - 8);
+  check("pitchFromCtrlOffset 20° down is a real command", near(mid, -35 * t, 1e-9) && mid < -10, r3(mid));
+  check("dominantPitchDeg same-sign takes larger |mag|", C.dominantPitchDeg(-10, -35) === -35 && C.dominantPitchDeg(12, 4) === 12);
+  check("dominantPitchDeg opposite-sign still takes larger |mag|", C.dominantPitchDeg(-35, 5) === -35 && C.dominantPitchDeg(20, -8) === 20);
+}
+
+{
+  // Pitching the controller toward the floor with ZERO hand ΔY.
+  const grabGrip = { x: 0, y: pivot.y + 0.35, z: pivot.z - 0.32 };
+  const session = grabAt(grabGrip, { ctrlPitchDeg: 0 });
+  const still = evaluate(session, grabGrip, { ctrlPitchDeg: 0 });
+  check("controller at grab tilt, still hands -> pitch 0", still.pitchDeg === 0, r3(still.pitchDeg));
+  const fullTilt = evaluate(session, grabGrip, { ctrlPitchDeg: -38 });
+  check("controller nose at floor, zero ΔY -> full dive command", fullTilt.pitchDeg === -35, r3(fullTilt.pitchDeg));
+  const vyHover = C.verticalSpeedFromPitch(fullTilt.pitchDeg, 0);
+  check("full controller tilt at hover -> vy <= -8 m/s", vyHover <= -8, r3(vyHover));
+  const vy0 = C.broomFlightVelocity({ x: 0, y: 0, z: -1 }, fullTilt.pitchDeg, 0);
+  check("broomFlightVelocity full tilt at speed 0 still dives fast", vy0.y <= -8 && vy0.x === 0 && vy0.z === 0, r3(vy0.y));
+  const modest = evaluate(session, grabGrip, { ctrlPitchDeg: -20 });
+  const vyModest = C.verticalSpeedFromPitch(modest.pitchDeg, 0);
+  check("controller pitched 20° down at hover -> brisk ~4–6 m/s", vyModest <= -4 && vyModest >= -7, r3(vyModest));
+}
+
+{
+  // Lowering the hand 6 cm while hovering — used to be ~-1.3 m/s.
+  const grabGrip = { x: 0, y: pivot.y + 0.35, z: pivot.z - 0.32 };
+  const session = grabAt(grabGrip);
+  const down6 = { x: grabGrip.x, y: grabGrip.y - 0.06, z: grabGrip.z };
+  const dive = evaluate(session, down6);
+  const vy = C.verticalSpeedFromPitch(dive.pitchDeg, 0);
+  const oldSnail = -5 * Math.tan(15 * Math.PI / 180); // ~-1.34
+  check("6 cm hand drop while hovering -> dive pitch", dive.pitchDeg < -10, r3(dive.pitchDeg));
+  check("6 cm hand drop at hover -> brisk descent, not the old -1.3 m/s", vy <= -4 && vy < oldSnail * 2, `vy=${r3(vy)} old=${r3(oldSnail)}`);
+}
+
+{
+  // Looking/leaning down drops head.y 10 cm → pivot.y ~5 cm.
+  // Old pitch used (grip.y − live pivot.y) − (grip0.y − pivot0.y),
+  // so a 8 cm hand drop became 3 cm (deadzone) and vy went to 0.
+  const head0 = { x: 0, y: 1.65, z: 0 };
+  const fwd = { x: 0, y: 0, z: -1 };
+  const pivot0 = C.computePivot(head0, fwd, 0);
+  const grip0 = { x: 0, y: pivot0.y + 0.35, z: pivot0.z - 0.32 };
+  const session = C.createBroomSession();
+  C.stepBroomSession(session, { gripping: true, headYawDeg: 0, flightYawDeg: 0, dt });
+  C.evaluateBroomControl({
+    pivot: pivot0, grip: grip0, session, triggerValue: 0, gripping: true,
+  });
+  check("lean-test grab stores rig-local grip Y, not pivot-relative", near(session.neutralGripY, grip0.y, 1e-9), r3(session.neutralGripY));
+
+  const down8 = { x: grip0.x, y: grip0.y - 0.08, z: grip0.z };
+  const noLean = C.evaluateBroomControl({
+    pivot: pivot0, grip: down8, session, triggerValue: 0, gripping: true,
+  });
+  const head1 = { x: 0, y: 1.55, z: 0 };
+  const pivot1 = C.computePivot(head1, fwd, 0);
+  check("looking down 10 cm drops pivot.y by ~5 cm", near(pivot0.y - pivot1.y, 0.05, 1e-6), r3(pivot0.y - pivot1.y));
+  const stillLean = C.evaluateBroomControl({
+    pivot: pivot1, grip: grip0, session, triggerValue: 0, gripping: true,
+  });
+  check("looking down with still hands does not start a dive", stillLean.pitchDeg === 0, r3(stillLean.pitchDeg));
+  const leaned = C.evaluateBroomControl({
+    pivot: pivot1, grip: down8, session, triggerValue: 0, gripping: true,
+  });
+  check("looking down 10 cm does not cancel or reduce the 8 cm dive", near(leaned.pitchDeg, noLean.pitchDeg, 1e-6) && leaned.pitchDeg < -15, `lean=${r3(leaned.pitchDeg)} nolean=${r3(noLean.pitchDeg)}`);
+  const vyLean = C.verticalSpeedFromPitch(leaned.pitchDeg, 0);
+  const vyNo = C.verticalSpeedFromPitch(noLean.pitchDeg, 0);
+  check("leaning-down dive |vy| matches the no-lean dive", near(vyLean, vyNo, 1e-6) && vyLean <= -4, `vy=${r3(vyLean)}`);
+}
+
+{
+  // Hand drop and controller tilt: either alone can full-dive;
+  // a level wrist with a dropped hand still dives.
+  const grabGrip = { x: 0, y: pivot.y + 0.35, z: pivot.z - 0.32 };
+  const session = grabAt(grabGrip, { ctrlPitchDeg: 0 });
+  const down10 = { x: grabGrip.x, y: grabGrip.y - 0.10, z: grabGrip.z };
+  const handOnly = evaluate(session, down10, { ctrlPitchDeg: 0 });
+  check("10 cm hand drop, wrist level -> full dive", handOnly.pitchDeg === -35, r3(handOnly.pitchDeg));
+  const tiltOnly = evaluate(session, grabGrip, { ctrlPitchDeg: -38 });
+  check("full handle tilt, hand unmoved -> full dive", tiltOnly.pitchDeg === -35, r3(tiltOnly.pitchDeg));
+  const both = evaluate(session, down10, { ctrlPitchDeg: -38 });
+  check("hand drop + handle tilt still full dive (dominant, not cancelled)", both.pitchDeg === -35, r3(both.pitchDeg));
 }
 
 console.log("passed " + pass + ", failed " + fail);

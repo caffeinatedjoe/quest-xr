@@ -146,6 +146,39 @@ angle directly (no second deadzone) with a 5 m/s hover floor, so
 the same 8 cm up. Climb, turn, headset flight frame, steer frame,
 forward-only, yaw-around-head, and tip-leads are unchanged.
 
+**Round 7 — diving still too slow on Quest 2 (controllers).**
+Round 6 made an 8 cm hand drop *register* as a dive, and
+left/right / climbing stayed good, but Joe: *"Diving isn't
+working any better"* — looking down, lowering the hand, and
+pitching the controller straight at the floor still crawled.
+Three remaining causes:
+
+1. **Controller pitch was ignored.** `game.ts` only read
+   `gripSpaces[side].getWorldPosition()`. Pointing the handle
+   nose at the floor did nothing.
+2. **Hover dive was still `5 · tan(35°) ≈ −3.5 m/s`.** Tucking
+   the hand toward the torso also killed extra-reach, so you
+   fell back to that floor. A 6 cm drop mapped to 15° →
+   **−1.34 m/s**. Climbing at 10–14 m/s × tan(35°) was 3–7×
+   faster, because raising the arm extends reach.
+3. **Looking down ate ΔY.** `offset.y = grip.y − pivot.y` and
+   `pivot.y = head.y · 0.50` every frame. A 10 cm head dip
+   dropped the pivot 5 cm and cancelled half the hand drop
+   (an 8 cm drop became 3 cm — the deadzone).
+
+Fixed: pitch ΔY is **rig-local `grip.y − neutralGripY`**
+(captured at grab, independent of live `head.y`). Controllers
+add grip-space **−Z pitch vs grab** (8° / 38°), combined with
+the hand-drop command by whichever has larger |magnitude| — so
+a nose-down handle full-dives with a still hand, and a lowered
+hand full-dives with a level wrist. XR `vy` is a **direct
+mapping** (`diveHoverSpeedMps` 11 at hover, scaling to 14 at
+full speed), not `tan()`. A modest 6 cm drop or 20° handle
+tilt already descends ~4–6 m/s; full dive at hover is −11 m/s.
+Climb, turn, headset flight frame, steer frame, forward-only,
+yaw-around-head, tip-leads, and desktop WASD/mouse are
+unchanged. `broom-control.ts` still has no three.js import.
+
 ## Prior art
 
 Grab-relative / clutch-style / virtual-joystick-from-hand-offset
@@ -248,9 +281,11 @@ estimated:
    missing sample holds the last good local point for
    `releaseHoldSec` instead of feeding a stale world wrist.
 5. **Neutral pose.** Rising edge of the latch: store the current
-   pivot→hand vector in the **steer** frame. That pose is hover. A
-   real re-grab records a new neutral; a one-frame dropout does
-   **not**.
+   pivot→hand vector in the **steer** frame, the **rig-local grip
+   Y**, and (controllers) the grip-space −Z elevation. That pose
+   is hover. A real re-grab records a new neutral; a one-frame
+   dropout does **not**. Live `head.y` / `pivot.y` never shift
+   the vertical reference.
 6. **Broom mesh** is a **child of the XR origin**, placed along
    pivot→grip in rig-local every frame: shaft through the grip at
    broom-local Z `gripLocalZ`, tip (−Z) along that vector. No
@@ -295,19 +330,29 @@ right = +90°; pitch + = climb). `offset = grip − pivot`,
   Farther deflection → faster |rate| → tighter
   `speed / |ω|` circle. Hover (speed 0) still rotates the
   view.
-- **Pitch:** body-local **ΔY** vs the grab pose
-  (`steerBody.y − neutralBody.y`), linearly smoothed with
-  `pitchInputSmoothTauSec` (metres, not a wrapped angle). 0
-  inside `pitchDeadzoneM` (3 cm), then linear to
-  ±`pitchSaturateDeg` at `pitchSaturateM` (10 cm). Raising the
-  hand climbs; lowering it dives — a modest drop that stays above
-  the hips is already a real dive. Forward extra-reach does not
-  change pitch. XR `broomFlightVelocity` uses
-  `vy = max(speed, pitchHoverSpeedMps) · tan(mappedPitch)` with
-  **no second angular deadzone** (desktop WASD/mouse still uses
-  `flight.ts` `climbRate`). Hover floor means you can descend
-  without first reaching cruise speed; at 14 m/s the same pitch
-  still scales up.
+- **Pitch:** two commands, then whichever has larger |magnitude|
+  (so they cannot cancel when they agree, and either input can
+  full-dive alone):
+  1. Rig-local **grip Y vs grab** (`grip.y − neutralGripY`),
+     mapped 0 inside `pitchDeadzoneM` (3 cm), linear to
+     ±`pitchSaturateDeg` at `pitchSaturateM` (10 cm). **Not**
+     `grip.y − live pivot.y` — looking/leaning down must not
+     eat the hand drop. Forward extra-reach does not change
+     this. Tracked hands use this path only (no stable pointing
+     axis).
+  2. Controllers: grip-space **−Z elevation vs grab**
+     (`ctrlPitch − neutralCtrlPitchDeg`), 0 inside 8°, linear
+     to ±`pitchSaturateDeg` at 38°. Pointing the handle at the
+     floor is a full dive even if the hand barely lowered.
+  Combined command is linearly smoothed with
+  `pitchInputSmoothTauSec`. XR `broomFlightVelocity` maps it
+  **directly** to `vy` (`n · cap`, `cap` from
+  `diveHoverSpeedMps` 11 at hover to `diveFullSpeedMps` 14 at
+  full speed) — **no `tan()`, no second angular deadzone**.
+  Full dive at hover is −11 m/s; a 6 cm drop or 20° handle
+  tilt is already ~4–6 m/s. Desktop WASD/mouse still uses
+  `flight.ts` `climbRate`. `RIG_BOUNDS.minY = 0` softly clamps
+  a fast dive onto the pitch.
 - **Release** (no grip for longer than `releaseHoldSec`): all
   targets 0; existing output smoothing
   (`SPEED_SMOOTHNESS`/`TURN_SMOOTHNESS`) coasts to hover. A
@@ -358,9 +403,10 @@ than `releaseHoldSec` does.
 | `reachFullExtraM` | 0.30 m | Extra reach at full 14 m/s |
 | `yawDeadzoneDeg` / `yawSaturateDeg` | 5° / 32° | Turn mapping (steer frame; modest left/right is already a real rate) |
 | `steerRetargetDeadzoneDeg` | 5° | Hands this close to headset forward retarget the steer frame (physical turn) |
-| `pitchDeadzoneM` / `pitchSaturateM` | 0.03 / 0.10 m | Vertical stick travel vs grab (3 cm noise floor; 10 cm is full climb/dive, above the hips) |
-| `pitchSaturateDeg` | 35° | Mapped pitch command at full ΔY (same tan() cap as before) |
-| `pitchHoverSpeedMps` | 5 | Minimum speed used for `vy` so hover/low-speed still dives |
+| `pitchDeadzoneM` / `pitchSaturateM` | 0.03 / 0.10 m | Vertical stick travel vs grab-time grip Y (3 cm noise floor; 10 cm is full climb/dive, above the hips) |
+| `pitchSaturateDeg` | 35° | Mapped pitch command at full ΔY or full handle tilt |
+| `ctrlPitchDeadzoneDeg` / `ctrlPitchSaturateDeg` | 8° / 38° | Controller handle tilt vs grab (nose-down is a dive even with zero hand drop) |
+| `diveHoverSpeedMps` / `diveFullSpeedMps` | 11 / 14 | Direct |vy| at full dive: 11 m/s hovering, 14 m/s at top speed |
 | `maxSpeedMps` / `maxTurnDegPerSec` | 14 / 120 | Speed matches `flight.ts`; XR turn is faster so a held steer is an unmistakable circle |
 | `triggerBoostMaxMps` | 4 | Controller trigger boost on top of extra-reach speed |
 
@@ -380,9 +426,12 @@ stick, never above a deflection that should already be turning.
 If you grab with the arm already at full extension you cannot add
 more reach — tuck and re-grab; the new pose is the new hover.
 
-Lower the broom ~8–10 cm from wherever you grabbed (stomach is
-enough; you do not need to reach the hips) to dive. The same
-raise climbs. If a still hand bobbles altitude, widen
-`pitchDeadzoneM` a centimetre; if full dive still needs too much
-arm, lower `pitchSaturateM` (never so far that a noise-sized
-drop saturates).
+Lower the broom ~6–10 cm from wherever you grabbed (stomach is
+enough; you do not need to reach the hips) **or** pitch the
+controller nose toward the floor to dive. The same raise / nose
+up climbs. Looking down no longer cancels the drop. If a still
+hand bobbles altitude, widen `pitchDeadzoneM` a centimetre; if
+full dive still needs too much arm, lower `pitchSaturateM`
+(never so far that a noise-sized drop saturates). If handle-tilt
+dives too eagerly, widen `ctrlPitchDeadzoneDeg`; if a full
+nose-down still feels slow, raise `diveHoverSpeedMps`.
