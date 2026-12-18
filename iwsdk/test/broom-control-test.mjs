@@ -13,9 +13,11 @@ const near = (a, b, eps = 1e-6) => Math.abs(a - b) <= eps;
 
 // --- Config sanity ---
 check("config pivot ratio 0.50", cfg.pivotHeightRatio === 0.50);
-check("config caps match flight (14 m/s, 70 deg/s, boost 4)", cfg.maxSpeedMps === 14 && cfg.maxTurnDegPerSec === 70 && cfg.triggerBoostMaxMps === 4);
+check("config caps: 14 m/s, 120 deg/s turn, boost 4", cfg.maxSpeedMps === 14 && cfg.maxTurnDegPerSec === 120 && cfg.triggerBoostMaxMps === 4);
 check("config grab-relative extras (deadzone 6 cm, full 30 cm)", cfg.reachDeadzoneM === 0.06 && cfg.reachFullExtraM === 0.30);
-check("config yaw/pitch deadzones widened for Quest 2 hand noise", cfg.yawDeadzoneDeg === 8 && cfg.pitchDeadzoneDeg === 8);
+check("config yaw deadzone/sat for unmistakable steer", cfg.yawDeadzoneDeg === 5 && cfg.yawSaturateDeg === 32);
+check("config pitch deadzone still widened for Quest 2 hand noise", cfg.pitchDeadzoneDeg === 8);
+check("config steer retarget is not wider than the yaw deadzone", cfg.steerRetargetDeadzoneDeg <= cfg.yawDeadzoneDeg);
 check("config pivot unsmoothed in local space", cfg.pivotSmoothTauSec === 0);
 check("config release hold covers ~13 frames at 72 Hz", cfg.releaseHoldSec === 0.18);
 check("config One Euro + yaw/pitch input tau", cfg.gripOneEuroMinCutoffHz === 1.2 && cfg.yawInputSmoothTauSec === 0.12 && cfg.pitchInputSmoothTauSec === 0.12);
@@ -179,7 +181,7 @@ function dirFromYawPitch(yawDeg, pitchDeg = 0, len = 0.6) {
   check("left and right offsets give opposite yaw rates", Math.sign(right.turnRateDegPerSec) === -Math.sign(left.turnRateDegPerSec)
     && near(Math.abs(right.turnRateDegPerSec), Math.abs(left.turnRateDegPerSec), 1e-6));
   const sat = evaluate(session, dirFromYawPitch(15 + 90, 0, 0.55));
-  check("large yaw offset saturates at 70 deg/s", sat.turnRateDegPerSec === 70, r3(sat.turnRateDegPerSec));
+  check("large yaw offset saturates at max turn", sat.turnRateDegPerSec === cfg.maxTurnDegPerSec, r3(sat.turnRateDegPerSec));
 }
 
 // --- Up / down of grab pose: pitch ---
@@ -201,7 +203,7 @@ function dirFromYawPitch(yawDeg, pitchDeg = 0, len = 0.6) {
   const smallYaw = evaluate(session, dirFromYawPitch(4, 0, 0.55));
   check("yaw offset inside deadzone -> no turn", smallYaw.turnRateDegPerSec === 0, r3(smallYaw.yawErrorDeg));
   const justOut = evaluate(session, dirFromYawPitch(10, 0, 0.55));
-  check("yaw just outside deadzone -> gentle proportional turn", justOut.turnRateDegPerSec > 0 && justOut.turnRateDegPerSec < 20, r3(justOut.turnRateDegPerSec));
+  check("yaw just outside deadzone -> gentle proportional turn", justOut.turnRateDegPerSec > 10 && justOut.turnRateDegPerSec < 40, r3(justOut.turnRateDegPerSec));
   const smallPitch = evaluate(session, dirFromYawPitch(0, 4, 0.55));
   check("pitch offset inside deadzone -> 0", smallPitch.pitchDeg === 0, r3(smallPitch.pitchDeg));
   const smallReach = evaluate(session, dirFromYawPitch(0, 0, 0.55 + 0.03));
@@ -221,6 +223,7 @@ function dirFromYawPitch(yawDeg, pitchDeg = 0, len = 0.6) {
   check("while grabbing, body yaw snaps to headset yaw", near(session.bodyYawDeg, 5, 1e-9), r3(session.bodyYawDeg));
   check("tiny still-hands glance stays inside yaw deadzone", glanced.turnRateDegPerSec === 0, r3(glanced.yawErrorDeg));
   check("tiny glance does not add speed", glanced.speedMps === 0);
+  check("tiny glance retargets the steer frame onto the headset", near(session.steerYawDeg, 5, 1e-9), r3(session.steerYawDeg));
 }
 
 // --- In-game yaw of the origin does not feed back into the stick ---
@@ -583,6 +586,139 @@ function physicalFrontGrip(headYawDeg, reach) {
   const back = evaluate(session, behind, { triggerValue: 1 });
   check("broom swung behind torso -> 0 speed (no reverse, no trigger)", back.speedMps === 0, r3(back.speedMps));
   check("speedFromExtraReach itself never goes negative", C.speedFromExtraReach(-10, 1) >= 0 && C.speedFromExtraReach(0, -5) >= 0);
+}
+
+// --- Look-into-turn must not cancel a held left/right broom ---
+{
+  const grabGrip = dirFromYawPitch(0, 0, 0.55);
+  const session = grabAt(grabGrip);
+  C.stepBroomSession(session, {
+    gripping: true, headYawDeg: -12, flightYawDeg: 0, dt,
+  });
+  const left = evaluate(session, dirFromYawPitch(-25, 0, 0.55));
+  check("look into a left steer does not cancel left turn", left.turnRateDegPerSec < -40, r3(left.turnRateDegPerSec));
+  check("steer frame stays at grab yaw while broom is left of gaze", near(session.steerYawDeg, 0, 1e-6), r3(session.steerYawDeg));
+  check("body yaw still snaps to the headset (flight frame)", near(session.bodyYawDeg, -12, 1e-6), r3(session.bodyYawDeg));
+}
+{
+  const grabGrip = dirFromYawPitch(0, 0, 0.55);
+  const session = grabAt(grabGrip);
+  C.stepBroomSession(session, {
+    gripping: true, headYawDeg: 12, flightYawDeg: 0, dt,
+  });
+  const right = evaluate(session, dirFromYawPitch(25, 0, 0.55));
+  check("look into a right steer does not cancel right turn", right.turnRateDegPerSec > 40, r3(right.turnRateDegPerSec));
+  check("steer frame stays at grab yaw while broom is right of gaze", near(session.steerYawDeg, 0, 1e-6), r3(session.steerYawDeg));
+}
+
+// --- Holding left/right with zero head rotation continuously yaws ---
+{
+  check("inGameYawDeltaRad: left turn rate increases three.js Y (CCW)", C.inGameYawDeltaRad(-90, 1) > 0);
+  check("inGameYawDeltaRad: right turn rate decreases three.js Y", C.inGameYawDeltaRad(90, 1) < 0);
+  check("turn radius shrinks as |rate| grows", C.turnRadiusM(14, 120) < C.turnRadiusM(14, 40));
+  check("turn radius is infinite at zero rate", !isFinite(C.turnRadiusM(14, 0)));
+}
+
+function integrateHeldYaw(yawOffsetDeg, seconds, extraReachM = 0) {
+  const grabGrip = dirFromYawPitch(0, 0, 0.55);
+  const session = grabAt(grabGrip);
+  const grip = dirFromYawPitch(yawOffsetDeg, 0, 0.55 + extraReachM);
+  const headLocal = { x: 0.2, y: 1.65, z: -0.15 };
+  const rigPos = { x: 4, y: 2, z: -3 };
+  let rigYaw = 0.1;
+  const head0 = C.rigLocalToWorld(headLocal, rigPos, rigYaw);
+  const step = 1 / 72;
+  const n = Math.round(seconds / step);
+  let heading = C.flightHeadingDeg((-rigYaw * 180) / Math.PI, 0);
+  let lastRate = 0;
+  let signFlips = 0;
+  let prevSign = 0;
+  for (let i = 0; i < n; i++) {
+    C.stepBroomSession(session, {
+      gripping: true, headYawDeg: 0, flightYawDeg: 0, dt: step,
+    });
+    const ctl = C.evaluateBroomControl({
+      pivot, grip, session, triggerValue: 0, gripping: true, dt: step,
+    });
+    lastRate = ctl.turnRateDegPerSec;
+    const sign = Math.sign(lastRate) || prevSign;
+    if (prevSign && sign && sign !== prevSign) signFlips++;
+    prevSign = sign;
+    const dYaw = C.inGameYawDeltaRad(ctl.turnRateDegPerSec, step);
+    const out = { x: 0, y: 0, z: 0 };
+    rigYaw = C.yawRigAroundHead(rigPos, rigYaw, headLocal, dYaw, out);
+    rigPos.x = out.x; rigPos.y = out.y; rigPos.z = out.z;
+    heading = C.wrapDeg(heading + ctl.turnRateDegPerSec * step);
+  }
+  const head1 = C.rigLocalToWorld(headLocal, rigPos, rigYaw);
+  return {
+    heading, lastRate, signFlips, rigYaw, extraReachM,
+    headDrift: Math.hypot(head1.x - head0.x, head1.z - head0.z),
+    radius: C.turnRadiusM(14, lastRate),
+  };
+}
+
+{
+  const left = integrateHeldYaw(-22, 2.0);
+  check("hold left, head still: turn rate stays left the whole time", left.lastRate < -40 && left.signFlips === 0, r3(left.lastRate) + " flips=" + left.signFlips);
+  check("hold left, head still: yawRight heading rotates left (negative)", left.heading < -60, r3(left.heading));
+  check("hold left, head still: three.js Y increases (CCW / left)", left.rigYaw > 0.1 + 0.5, r3(left.rigYaw));
+  check("hold left, head still: yaw around head keeps head XZ still", left.headDrift < 1e-6, r3(left.headDrift));
+}
+{
+  const right = integrateHeldYaw(22, 2.0);
+  check("hold right, head still: turn rate stays right the whole time", right.lastRate > 40 && right.signFlips === 0, r3(right.lastRate) + " flips=" + right.signFlips);
+  check("hold right, head still: yawRight heading rotates right (positive)", right.heading > 60, r3(right.heading));
+  check("hold right, head still: three.js Y decreases (CW / right)", right.rigYaw < 0.1 - 0.5, r3(right.rigYaw));
+  check("hold right, head still: yaw around head keeps head XZ still", right.headDrift < 1e-6, r3(right.headDrift));
+}
+{
+  const mild = integrateHeldYaw(-14, 0.5, 0.30);
+  const hard = integrateHeldYaw(-30, 0.5, 0.30);
+  check("larger left deflection -> faster left turn", hard.lastRate < mild.lastRate && mild.lastRate < 0, `mild=${r3(mild.lastRate)} hard=${r3(hard.lastRate)}`);
+  check("larger left deflection -> tighter circle (smaller radius)", hard.radius < mild.radius && isFinite(hard.radius) && isFinite(mild.radius), `mildR=${r3(mild.radius)} hardR=${r3(hard.radius)}`);
+}
+{
+  const mild = integrateHeldYaw(14, 0.5, 0.30);
+  const hard = integrateHeldYaw(30, 0.5, 0.30);
+  check("larger right deflection -> faster right turn", hard.lastRate > mild.lastRate && mild.lastRate > 0, `mild=${r3(mild.lastRate)} hard=${r3(hard.lastRate)}`);
+  check("larger right deflection -> tighter circle (smaller radius)", hard.radius < mild.radius, `mildR=${r3(mild.radius)} hardR=${r3(hard.radius)}`);
+}
+
+// Path actually curves: hold left at speed, heading change matches an arc.
+{
+  const grabGrip = dirFromYawPitch(0, 0, 0.55);
+  const session = grabAt(grabGrip);
+  const grip = dirFromYawPitch(-28, 0, 0.55 + 0.30);
+  const step = 1 / 72;
+  const seconds = 3;
+  const n = Math.round(seconds / step);
+  let heading = 0;
+  let turned = 0;
+  const pos = { x: 0, y: 0, z: 0 };
+  let rate = 0;
+  let speed = 0;
+  for (let i = 0; i < n; i++) {
+    C.stepBroomSession(session, {
+      gripping: true, headYawDeg: 0, flightYawDeg: 0, dt: step,
+    });
+    const ctl = C.evaluateBroomControl({
+      pivot, grip, session, triggerValue: 0, gripping: true, dt: step,
+    });
+    rate = ctl.turnRateDegPerSec;
+    speed = ctl.speedMps;
+    turned += rate * step;
+    heading = C.wrapDeg(heading + rate * step);
+    const fwd = C.yawRightToForward(heading);
+    pos.x += fwd.x * speed * step;
+    pos.z += fwd.z * speed * step;
+  }
+  check("held left + forward speed is flying", speed > 10, r3(speed));
+  check("held left + forward speed rotates ~a half-turn in 3 s", turned < -90, r3(turned));
+  const dist = Math.hypot(pos.x, pos.z);
+  const expectedR = C.turnRadiusM(speed, rate);
+  // A 3 s arc at this rate is well past 90°, so chord < 2R and not a straight line.
+  check("held left + forward speed leaves a curved path, not a straight line", dist > expectedR * 0.4 && dist < expectedR * 2.2, `dist=${r3(dist)} R=${r3(expectedR)} heading=${r3(heading)}`);
 }
 
 // --- Broom look-at: Object3D +Z at target, so target is centre − dir
