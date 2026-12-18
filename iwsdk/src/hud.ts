@@ -50,6 +50,9 @@ function makePanelMesh(w: number, h: number, planeW: number, planeH: number): { 
   canvas.height = h;
   const texture = new THREE.CanvasTexture(canvas);
   texture.colorSpace = THREE.SRGBColorSpace;
+  texture.generateMipmaps = true;
+  texture.minFilter = THREE.LinearMipmapLinearFilter;
+  texture.magFilter = THREE.LinearFilter;
   texture.anisotropy = 4;
   const mesh = new THREE.Mesh(
     new THREE.PlaneGeometry(planeW, planeH),

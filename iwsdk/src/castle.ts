@@ -151,6 +151,7 @@ function makeStoneTexture(): THREE.CanvasTexture {
   t.wrapT = THREE.RepeatWrapping;
   t.generateMipmaps = true;
   t.minFilter = THREE.LinearMipmapLinearFilter;
+  t.magFilter = THREE.LinearFilter;
   return t;
 }
 

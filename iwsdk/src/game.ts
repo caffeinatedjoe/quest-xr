@@ -35,6 +35,8 @@ import {
   CircleGeometry,
   DoubleSide,
   SRGBColorSpace,
+  LinearMipmapLinearFilter,
+  LinearFilter,
 } from '@iwsdk/core';
 import {
   MAX_SPEED,
@@ -48,6 +50,7 @@ import {
   isDesktopMovementCode,
   stepDesktopThrottle,
   wrapDeg,
+  PITCH_RADII,
 } from './flight.js';
 import type { Vec3Like } from './flight.js';
 import {
@@ -90,8 +93,11 @@ import {
   createRng,
 } from './snitch-ai.js';
 import type { SnitchState } from './snitch-ai.js';
-import { buildPitch } from './pitch.js';
+import { buildPitch, hoopPass, SUN_DIR } from './pitch.js';
 import type { PitchVisual } from './pitch.js';
+import { EXCITEMENT_DECAY_SEC } from './crowd.js';
+import { buildAtmosphere } from './atmosphere.js';
+import type { AtmosphereVisual } from './atmosphere.js';
 import { buildBroom, BROOM_TIP_Z } from './broom.js';
 import { buildSnitch } from './snitch.js';
 import { createStartPanel, createBroomHud, createCaughtPanel } from './hud.js';
@@ -125,7 +131,13 @@ function makeVignetteTexture(): CanvasTexture {
   g.addColorStop(1, 'rgba(0,0,0,0.92)');
   ctx.fillStyle = g;
   ctx.fillRect(0, 0, 256, 256);
-  return new CanvasTexture(canvas);
+  const tex = new CanvasTexture(canvas);
+  tex.colorSpace = SRGBColorSpace;
+  tex.generateMipmaps = true;
+  tex.minFilter = LinearMipmapLinearFilter;
+  tex.magFilter = LinearFilter;
+  tex.anisotropy = 4;
+  return tex;
 }
 
 export class QuidditchSystem extends createSystem({}) {
@@ -163,6 +175,7 @@ export class QuidditchSystem extends createSystem({}) {
   private bludgerHitCount = 0;
   private aiPlayers: ReturnType<typeof buildAiPlayers> | null = null;
   private pitchVisual: PitchVisual | null = null;
+  private atmosphere: AtmosphereVisual | null = null;
 
   // ?perf=1 head-locked FPS overlay (off unless requested).
   private perfEnabled = false;
@@ -236,6 +249,12 @@ export class QuidditchSystem extends createSystem({}) {
   private hudTimer = 0;
   private viewSnitchPos: Vec3Like = { x: 10, y: 10, z: 0 };
 
+  // Stadium crowd GPU cheer (0..1), spiked on catch / hoop / low dive.
+  private excitement = 0;
+  private prevHead = { x: 0, y: 1.6, z: 0.5 };
+  private headReady = false;
+  private standDiveCool = 0;
+
   // Preallocated temporaries (no per-frame allocation).
   private tmpA = new Vector3();
   private tmpB = new Vector3();
@@ -270,13 +289,12 @@ export class QuidditchSystem extends createSystem({}) {
     this.rendererRef.outputColorSpace = SRGBColorSpace;
     this.rendererRef.shadowMap.enabled = false;
     // Quest 2 render tuning (must be set before a session starts):
-    // native framebuffer scale, medium fixed foveation. The ?perf=1
-    // overlay shows the real frame rate on a headset so this can be
-    // tuned there (see docs/perf.md). 4x MSAA and multiviewStereo are
-    // owned by World.create; we do not add post-process or shadow maps.
+    // native framebuffer, foveation 0.68 (crisp center, GPU margin).
+    // World.create already enables 4x MSAA (`antialias: true`) and
+    // `multiviewStereo: true`. No post-process, no shadow maps.
     try {
       this.rendererRef.xr.setFramebufferScaleFactor(1.0);
-      this.rendererRef.xr.setFoveation(0.6);
+      this.rendererRef.xr.setFoveation(0.68);
     } catch {
       /* emulator without XR framebuffer control */
     }
@@ -303,6 +321,9 @@ export class QuidditchSystem extends createSystem({}) {
     }
 
     this.pitchVisual = buildPitch(this.sceneRef, this.rendererRef);
+    this.atmosphere = buildAtmosphere(SUN_DIR);
+    this.atmosphere.attach(this.cameraRef);
+    this.sceneRef.add(this.atmosphere.motes);
 
     // Broom + its HUD. Parent to the rig so a local hip placement
     // stays pinned under the player at any translation/yaw; a scene
@@ -398,6 +419,10 @@ export class QuidditchSystem extends createSystem({}) {
       this.perfCtx = canvas.getContext('2d')!;
       this.perfTexture = new CanvasTexture(canvas);
       this.perfTexture.colorSpace = SRGBColorSpace;
+      this.perfTexture.generateMipmaps = true;
+      this.perfTexture.minFilter = LinearMipmapLinearFilter;
+      this.perfTexture.magFilter = LinearFilter;
+      this.perfTexture.anisotropy = 4;
       this.perfPanel = new Mesh(
         new PlaneGeometry(0.54, 0.18),
         new MeshBasicMaterial({ map: this.perfTexture, transparent: true, depthTest: false, depthWrite: false })
@@ -465,6 +490,7 @@ export class QuidditchSystem extends createSystem({}) {
     this.stateEntity = this.world.createEntity();
     this.stateEntity.addComponent(GameState);
 
+    this.lockColorTextures();
     this.installDesktopInput();
 
     const w = window as unknown as Record<string, unknown>;
@@ -477,6 +503,36 @@ export class QuidditchSystem extends createSystem({}) {
       camera: this.cameraRef,
       snitch: this.snitch,
     };
+  }
+
+  // Trilinear mips + anisotropy 4, clamped to the GPU cap (Quest 2 is 16).
+  private lockColorTextures(): void {
+    const maxA = Math.min(4, this.rendererRef.capabilities.getMaxAnisotropy() || 4);
+    const lock = (tex: {
+      generateMipmaps: boolean;
+      minFilter: number;
+      magFilter: number;
+      anisotropy: number;
+    } | null | undefined): void => {
+      if (!tex) return;
+      tex.generateMipmaps = true;
+      tex.minFilter = LinearMipmapLinearFilter;
+      tex.magFilter = LinearFilter;
+      tex.anisotropy = Math.min(4, maxA);
+    };
+    const walk = (root: Object3D): void => {
+      root.traverse((obj) => {
+        const raw = (obj as Mesh).material;
+        if (!raw) return;
+        const list = Array.isArray(raw) ? raw : [raw];
+        for (const mat of list) {
+          lock((mat as { map?: Parameters<typeof lock>[0] }).map);
+        }
+      });
+    };
+    walk(this.sceneRef);
+    walk(this.cameraRef);
+    walk(this.rig);
   }
 
   private getState(): Record<string, unknown> {
@@ -767,6 +823,8 @@ export class QuidditchSystem extends createSystem({}) {
     this.catchPos.set(this.snitch.pos.x, this.snitch.pos.y, this.snitch.pos.z);
     this.snitchVisual.triggerBurst(this.snitch.pos);
     this.audio.chime();
+    this.excitement = 1;
+    this.pitchVisual?.crowd.setExcitement(this.excitement);
     this.caughtPanel.show(elapsed, this.bestSec);
     this.caughtPanel.mesh.position.copy(this.catchPos);
     this.snitchAlive = false;
@@ -810,6 +868,8 @@ export class QuidditchSystem extends createSystem({}) {
     if (presenting && !this.wasPresenting) {
       this.audio.ensure();
       this.audio.startBuzz();
+      this.audio.startAmbience();
+      this.audio.setActive(true);
       this.startPanel.visible = false;
       this.roundStart = this.simTime;
       this.speedSmooth = 0;
@@ -829,6 +889,8 @@ export class QuidditchSystem extends createSystem({}) {
       this.broomDirSmooth.set(0, 0, -1);
     } else if (!presenting && this.wasPresenting) {
       this.audio.stopBuzz();
+      this.audio.setActive(false);
+      this.audio.stopAmbience();
       this.held = false;
       this.steeringHand = -1;
       this.grabbingHands = [false, false];
@@ -1114,6 +1176,31 @@ export class QuidditchSystem extends createSystem({}) {
     this.plainCamUp.y = this.tmpC.y;
     this.plainCamUp.z = this.tmpC.z;
     this.audio.updateListener(this.plainHead, this.plainCamFwd, this.plainCamUp);
+
+    if (this.standDiveCool > 0) this.standDiveCool -= dt;
+    this.excitement = Math.max(0, this.excitement - dt / EXCITEMENT_DECAY_SEC);
+    if (!this.viewMode && this.headReady) {
+      if (hoopPass(this.prevHead, this.plainHead)) {
+        this.excitement = Math.min(1, this.excitement + 0.55);
+      }
+      const ex = this.plainHead.x / PITCH_RADII.x;
+      const ez = this.plainHead.z / PITCH_RADII.z;
+      const nearBowl = ex * ex + ez * ez > 0.62;
+      const lowDive = this.plainHead.y < 7.5 && this.plainVel.y < -2.4 && this.speedSmooth > 8.5;
+      if (nearBowl && lowDive && this.standDiveCool <= 0) {
+        this.excitement = Math.min(1, this.excitement + 0.4);
+        this.standDiveCool = 1.6;
+      }
+    }
+    this.prevHead.x = this.plainHead.x;
+    this.prevHead.y = this.plainHead.y;
+    this.prevHead.z = this.plainHead.z;
+    this.headReady = true;
+    this.pitchVisual?.crowd.setExcitement(this.excitement);
+    this.atmosphere?.update(this.simTime, this.speedSmooth);
+    this.audio.setActive(presenting || this.desktopStarted);
+    this.audio.setSpeed(this.speedSmooth);
+    this.audio.setCrowdExcitement(this.excitement);
 
     if (this.viewMode) {
       this.snitch.pos.x = this.viewSnitchPos.x;
