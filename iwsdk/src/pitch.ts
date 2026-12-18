@@ -1,7 +1,8 @@
 // pitch.ts — the Quidditch pitch, film look (procedural, no film assets):
 // striped grass oval, tiered wooden stands with timber framing, eaves,
 // house trim bands, grand entry arches, railings, support posts and
-// hanging house-colour banners, four TALL corner towers with corbels,
+// hanging house-colour banners, GPU-swaying house-colour crowd on the
+// bench rows, four TALL corner towers with corbels,
 // stepped roofs, gold spires, GPU pennants and long drapes, golden
 // hoops on very tall poles, a golden-hour sky dome (warm horizon, sun
 // disc, drifting procedural clouds) and a layered Highland vista
@@ -15,13 +16,23 @@ import { buildVista, VISTA_APRON_RADIUS } from './vista.js';
 import type { VistaVisual } from './vista.js';
 import { buildCastle } from './castle.js';
 import type { CastleVisual } from './castle.js';
+import { buildCrowd } from './crowd.js';
+import type { CrowdVisual } from './crowd.js';
 
 export const PITCH_LENGTH = 120; // long axis (x), metres
 export const PITCH_WIDTH = 45; // short axis (z), metres
 export const HOOP_HEIGHTS = [12, 16, 20];
 export const HOOP_DIAMETER = 3.4;
-const HOOP_X = 52; // hoops sit just inside each end of the oval
-const HOOP_Z = [-4.5, 0, 4.5];
+export const HOOP_X = 52; // hoops sit just inside each end of the oval
+export const HOOP_Z = [-4.5, 0, 4.5];
+export const STAND_SEGMENTS = 44;
+export const STAND_TIERS = 4;
+export const HOUSE_PAIRS: [number, number][] = [
+  [0xa31621, 0xd9a514], // scarlet / gold
+  [0x1e6b3a, 0xc0c6cc], // green / silver
+  [0x1f4e9e, 0xb08d57], // blue / bronze
+  [0xe3b505, 0x222222], // yellow / black
+];
 
 // Golden-hour sun: ~16° elevation, front-right of the default -Z view
 // so the disc and Mie glow are visible on spawn. Shared with the
@@ -30,14 +41,6 @@ export const SUN_DIR = new THREE.Vector3(0.62, 0.28, -0.73).normalize();
 
 // Shader time uniforms (sky + GPU cloth). One write per frame, no CPU cloth.
 const timeUniforms: { value: number }[] = [];
-
-// House colour pairs (plain colours only, no crests): main + secondary.
-const HOUSE_PAIRS: [number, number][] = [
-  [0xa31621, 0xd9a514], // scarlet / gold
-  [0x1e6b3a, 0xc0c6cc], // green / silver
-  [0x1f4e9e, 0xb08d57], // blue / bronze
-  [0xe3b505, 0x222222], // yellow / black
-];
 
 function canvas(w: number, h: number): [HTMLCanvasElement, CanvasRenderingContext2D] {
   const c = document.createElement('canvas');
@@ -518,8 +521,8 @@ function buildHoops(scene: Scene): Group {
 // colour), plus large hanging house banners as real notched geometry,
 // GPU-waved, no alphaTest.
 function buildStands(scene: Scene): { blocks: InstancedMesh; banners: InstancedMesh } {
-  const segments = 44;
-  const tiers = 4;
+  const segments = STAND_SEGMENTS;
+  const tiers = STAND_TIERS;
   const blockGeo = new THREE.BoxGeometry(7.7, 1.5, 2.3);
   bakeVertexAO(blockGeo, 'box');
   const blockMat = new THREE.MeshStandardMaterial({
@@ -888,8 +891,32 @@ export type PitchVisual = {
   towers: { boxes: InstancedMesh; drapes: InstancedMesh };
   vista: VistaVisual;
   castle: CastleVisual;
+  crowd: CrowdVisual;
   update: (time: number) => void;
 };
+
+// True when the segment prev→curr passes through a hoop disc (YZ plane at ±HOOP_X).
+export function hoopPass(
+  prev: { x: number; y: number; z: number },
+  curr: { x: number; y: number; z: number },
+): boolean {
+  const r = HOOP_DIAMETER / 2;
+  for (const endX of [-HOOP_X, HOOP_X]) {
+    if ((prev.x - endX) * (curr.x - endX) > 0) continue;
+    const dx = curr.x - prev.x;
+    if (Math.abs(dx) < 1e-6) continue;
+    const t = (endX - prev.x) / dx;
+    if (t < 0 || t > 1) continue;
+    const y = prev.y + (curr.y - prev.y) * t;
+    const z = prev.z + (curr.z - prev.z) * t;
+    for (let i = 0; i < 3; i++) {
+      const dy = y - HOOP_HEIGHTS[i]!;
+      const dz = z - HOOP_Z[i]!;
+      if (dy * dy + dz * dz < r * r) return true;
+    }
+  }
+  return false;
+}
 
 export function buildPitch(scene: Scene, renderer: THREE.WebGLRenderer): PitchVisual {
   // Warm horizon-matched fog: distant hills and the bowl recede into
@@ -929,10 +956,15 @@ export function buildPitch(scene: Scene, renderer: THREE.WebGLRenderer): PitchVi
   const towers = buildTowers(scene);
   const vista = buildVista(scene, SUN_DIR);
   const castle = buildCastle(scene, SUN_DIR);
+  const crowd = buildCrowd();
+  crowd.mesh.castShadow = false;
+  crowd.mesh.receiveShadow = false;
+  scene.add(crowd.mesh);
   return {
-    field, hoops, stands, towers, vista, castle,
+    field, hoops, stands, towers, vista, castle, crowd,
     update(time: number) {
       for (let i = 0; i < timeUniforms.length; i++) timeUniforms[i]!.value = time;
+      crowd.update(time);
     },
   };
 }

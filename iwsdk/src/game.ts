@@ -48,6 +48,7 @@ import {
   isDesktopMovementCode,
   stepDesktopThrottle,
   wrapDeg,
+  PITCH_RADII,
 } from './flight.js';
 import type { Vec3Like } from './flight.js';
 import {
@@ -90,8 +91,9 @@ import {
   createRng,
 } from './snitch-ai.js';
 import type { SnitchState } from './snitch-ai.js';
-import { buildPitch } from './pitch.js';
+import { buildPitch, hoopPass } from './pitch.js';
 import type { PitchVisual } from './pitch.js';
+import { EXCITEMENT_DECAY_SEC } from './crowd.js';
 import { buildBroom, BROOM_TIP_Z } from './broom.js';
 import { buildSnitch } from './snitch.js';
 import { createStartPanel, createBroomHud, createCaughtPanel } from './hud.js';
@@ -235,6 +237,12 @@ export class QuidditchSystem extends createSystem({}) {
   private wasPresenting = false;
   private hudTimer = 0;
   private viewSnitchPos: Vec3Like = { x: 10, y: 10, z: 0 };
+
+  // Stadium crowd GPU cheer (0..1), spiked on catch / hoop / low dive.
+  private excitement = 0;
+  private prevHead = { x: 0, y: 1.6, z: 0.5 };
+  private headReady = false;
+  private standDiveCool = 0;
 
   // Preallocated temporaries (no per-frame allocation).
   private tmpA = new Vector3();
@@ -767,6 +775,8 @@ export class QuidditchSystem extends createSystem({}) {
     this.catchPos.set(this.snitch.pos.x, this.snitch.pos.y, this.snitch.pos.z);
     this.snitchVisual.triggerBurst(this.snitch.pos);
     this.audio.chime();
+    this.excitement = 1;
+    this.pitchVisual?.crowd.setExcitement(this.excitement);
     this.caughtPanel.show(elapsed, this.bestSec);
     this.caughtPanel.mesh.position.copy(this.catchPos);
     this.snitchAlive = false;
@@ -1114,6 +1124,27 @@ export class QuidditchSystem extends createSystem({}) {
     this.plainCamUp.y = this.tmpC.y;
     this.plainCamUp.z = this.tmpC.z;
     this.audio.updateListener(this.plainHead, this.plainCamFwd, this.plainCamUp);
+
+    if (this.standDiveCool > 0) this.standDiveCool -= dt;
+    this.excitement = Math.max(0, this.excitement - dt / EXCITEMENT_DECAY_SEC);
+    if (!this.viewMode && this.headReady) {
+      if (hoopPass(this.prevHead, this.plainHead)) {
+        this.excitement = Math.min(1, this.excitement + 0.55);
+      }
+      const ex = this.plainHead.x / PITCH_RADII.x;
+      const ez = this.plainHead.z / PITCH_RADII.z;
+      const nearBowl = ex * ex + ez * ez > 0.62;
+      const lowDive = this.plainHead.y < 7.5 && this.plainVel.y < -2.4 && this.speedSmooth > 8.5;
+      if (nearBowl && lowDive && this.standDiveCool <= 0) {
+        this.excitement = Math.min(1, this.excitement + 0.4);
+        this.standDiveCool = 1.6;
+      }
+    }
+    this.prevHead.x = this.plainHead.x;
+    this.prevHead.y = this.plainHead.y;
+    this.prevHead.z = this.plainHead.z;
+    this.headReady = true;
+    this.pitchVisual?.crowd.setExcitement(this.excitement);
 
     if (this.viewMode) {
       this.snitch.pos.x = this.viewSnitchPos.x;
