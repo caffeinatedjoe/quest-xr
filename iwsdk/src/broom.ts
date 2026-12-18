@@ -283,7 +283,9 @@ export function buildBroom(): Group {
   const woodPbr = pbrMaps('wood', 2);
   const woodMat = new THREE.MeshStandardMaterial({
     map: makeWoodTexture(),
-    normalMap: pbrMaps('leather', 2).normalMap,
+    // Leather ships no albedo file: base colour (canvas wood map +
+    // vertex colours) carries the tone; load only its normal map.
+    normalMap: pbrMaps('leather', 2, false, { albedo: false, roughness: false }).normalMap,
     roughnessMap: woodPbr.roughnessMap,
     vertexColors: true,
     roughness: 1,

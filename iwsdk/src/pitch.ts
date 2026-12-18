@@ -563,6 +563,78 @@ function buildHoops(scene: Scene): Group {
   return group;
 }
 
+// Continuous exterior facade: a smooth stone ribbon wall following the
+// top-tier ellipse behind the stands (outer face 2.75 m out from the
+// top-tier centre curve, buried skirt to y=-1.2, coping line at the
+// eaves). One draw call replaces the see-through ring of rear posts
+// and diagonal braces, so the bowl reads as a solid monumental wall
+// from outside. UVs are pre-scaled for the shared repeat-3 stone maps.
+function buildFacadeGeometry(): THREE.BufferGeometry {
+  const samples = 96;
+  const fTop = 1.16 + 3 * 0.055;
+  const yBot = -1.2;
+  const yTop = 7.2;
+  const offIn = 1.75;
+  const offOut = 2.75;
+  const uvScale = 3 * 3.4; // repeat-3 stone texture, ~3.4 m tile
+  type Pt = { x: number; z: number; ox: number; oz: number; u: number };
+  const pts: Pt[] = [];
+  let arc = 0;
+  let prevX = 0;
+  let prevZ = 0;
+  for (let i = 0; i <= samples; i++) {
+    const a = (i / samples) * Math.PI * 2;
+    const x = Math.cos(a) * (PITCH_LENGTH / 2) * fTop;
+    const z = Math.sin(a) * ((PITCH_WIDTH / 2) * fTop + 3 * 1.1);
+    if (i > 0) arc += Math.hypot(x - prevX, z - prevZ);
+    prevX = x;
+    prevZ = z;
+    const hl = Math.hypot(x, z) || 1;
+    pts.push({ x, z, ox: x / hl, oz: z / hl, u: arc / uvScale });
+  }
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const cols: number[] = [];
+  const P = (p: Pt, off: number, y: number): [number, number, number] => [
+    p.x + p.ox * off, y, p.z + p.oz * off,
+  ];
+  const quad = (
+    a: [number, number, number], ua: [number, number], aoA: number,
+    b: [number, number, number], ub: [number, number], aoB: number,
+    c: [number, number, number], uc: [number, number], aoC: number,
+    d: [number, number, number], ud: [number, number], aoD: number,
+  ) => {
+    positions.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
+    positions.push(a[0], a[1], a[2], c[0], c[1], c[2], d[0], d[1], d[2]);
+    uvs.push(ua[0], ua[1], ub[0], ub[1], uc[0], uc[1], ua[0], ua[1], uc[0], uc[1], ud[0], ud[1]);
+    cols.push(aoA, aoA, aoA, aoB, aoB, aoB, aoC, aoC, aoC, aoA, aoA, aoA, aoC, aoC, aoC, aoD, aoD, aoD);
+  };
+  const vBot = yBot / uvScale;
+  const vTop = yTop / uvScale;
+  for (let i = 0; i < samples; i++) {
+    const p = pts[i]!;
+    const q = pts[i + 1]!;
+    const oB0 = P(p, offOut, yBot);
+    const oB1 = P(q, offOut, yBot);
+    const oT0 = P(p, offOut, yTop);
+    const oT1 = P(q, offOut, yTop);
+    const iT0 = P(p, offIn, yTop);
+    const iT1 = P(q, offIn, yTop);
+    const iB0 = P(p, offIn, yBot);
+    const iB1 = P(q, offIn, yBot);
+    // Outer face (normals outward), top coping, inner face (to pitch).
+    quad(oB0, [p.u, vBot], 0.52, oT0, [p.u, vTop], 1.0, oT1, [q.u, vTop], 1.0, oB1, [q.u, vBot], 0.52);
+    quad(oT0, [p.u, offOut / uvScale], 1.0, iT0, [p.u, offIn / uvScale], 0.9, iT1, [q.u, offIn / uvScale], 0.9, oT1, [q.u, offOut / uvScale], 1.0);
+    quad(iT0, [p.u, vTop], 0.88, iB0, [p.u, vBot], 0.5, iB1, [q.u, vBot], 0.5, iT1, [q.u, vTop], 0.88);
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(positions), 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(uvs), 2));
+  geo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(cols), 3));
+  geo.computeVertexNormals();
+  return geo;
+}
+
 // Tiered wooden stands: plank-textured tier blocks with baked vertex AO,
 // bench seats/backs, support posts, railings, timber framing, eaves and
 // entry arches (all trim in ONE unit-box InstancedMesh with per-instance
@@ -578,7 +650,7 @@ function buildStands(scene: Scene): { blocks: InstancedMesh; banners: InstancedM
   });
   const blocks = new THREE.InstancedMesh(blockGeo, blockMat, segments * tiers);
   // benches/posts/rails + rear timber/braces/eaves/bands + 8 entry arches.
-  const trimCount = segments * tiers * 4 + segments * 16 + 220;
+  const trimCount = segments * tiers * 4 + segments * 20 + 320;
   const trimGeo = new THREE.BoxGeometry(1, 1, 1);
   bakeVertexAO(trimGeo, 'box');
   const trim = new THREE.InstancedMesh(
@@ -612,6 +684,17 @@ function buildStands(scene: Scene): { blocks: InstancedMesh; banners: InstancedM
     new THREE.MeshStandardMaterial({ roughness: 0.9, side: THREE.DoubleSide }),
     bannerCount,
   );
+  // Solid stone exterior wall behind the stands (see builder above).
+  const facade = new THREE.Mesh(
+    buildFacadeGeometry(),
+    new THREE.MeshStandardMaterial({
+      ...pbrMaps('stone', 3), color: 0xb2a695, roughness: 1, vertexColors: true, envMapIntensity: 0.18,
+    }),
+  );
+  facade.castShadow = false;
+  facade.receiveShadow = false;
+  facade.frustumCulled = false;
+  scene.add(facade);
   const m = new THREE.Matrix4();
   const q = new THREE.Quaternion();
   const e = new THREE.Euler();
@@ -722,26 +805,53 @@ function buildStands(scene: Scene): { blocks: InstancedMesh; banners: InstancedM
       cxBand - ixBand * 1.22, 3.82, czBand - izBand * 1.22,
       yaw, 7.5, 0.26, 0.18, pairBand[0],
     );
-    // Grand entry arches at eight bowl gates (pitch-facing, low flight).
+    // Heavy exterior buttresses on the stone facade (outer face at
+    // +2.75 from the top-tier centre), with a timber coping rail along
+    // its top and a stone base strip grounding it. These replace the
+    // flimsy see-through stilt ring seen from outside.
+    for (const sideSign of [-1, 1] as const) {
+      putTrim(
+        cxTop - ixTop * 2.98 + tx * 3.2 * sideSign, 3.0, czTop - izTop * 2.98 + tz * 3.2 * sideSign,
+        yaw, 0.62, 8.2, 0.55, 0x4a3018,
+      );
+    }
+    putTrim(cxTop - ixTop * 2.25, 7.28, czTop - izTop * 2.25, yaw, 10.4, 0.34, 1.3, 0x3d2c19);
+    putTrim(cxTop - ixTop * 2.8, 0.25, czTop - izTop * 2.8, yaw, 10.4, 0.95, 0.16, 0x6e5a44);
+    // Grand entry arches at eight bowl gates (pitch-facing, low flight),
+    // seated back against the lowest tier: tier-0 front face is 1.15 m
+    // inward of its centre, so the arch centreline sits 1.5 m inward —
+    // pier backs (0.45 m) embed into the tier/plinth face, wide feet
+    // ground the piers on the track, and a dark recess panel flush
+    // with the tier face backs the opening. The centre voussoir is a
+    // flush vertical stone keystone (no floating tilted wedge).
     if (i % 6 === 0) {
-      const fA = 1.095;
-      const axp = ca * (PITCH_LENGTH / 2) * fA;
-      const azp = sa * ((PITCH_WIDTH / 2) * fA);
-      const hlA = Math.hypot(axp, azp) || 1;
-      const ixA = -axp / hlA;
-      const izA = -azp / hlA;
+      const f0 = 1.16;
+      const cx0 = ca * (PITCH_LENGTH / 2) * f0;
+      const cz0 = sa * ((PITCH_WIDTH / 2) * f0);
+      const hl0 = Math.hypot(cx0, cz0) || 1;
+      const ix0 = -cx0 / hl0;
+      const iz0 = -cz0 / hl0;
+      const axp = cx0 + ix0 * 1.5;
+      const azp = cz0 + iz0 * 1.5;
       const stone = 0x6e5a44;
-      putTrim(axp + tx * 2.05 + ixA * 0.15, 2.55, azp + tz * 2.05 + izA * 0.15, yaw, 0.74, 5.1, 0.74, stone);
-      putTrim(axp - tx * 2.05 + ixA * 0.15, 2.55, azp - tz * 2.05 + izA * 0.15, yaw, 0.74, 5.1, 0.74, stone);
-      putTrim(axp + ixA * 0.1, 5.25, azp + izA * 0.1, yaw, 4.7, 0.62, 0.95, 0x5c4a36);
-      // Segmented round arch (5 voussoirs) instead of stick X-braces.
+      const stoneLight = 0x8a7358;
+      putTrim(axp - ix0 * 0.42, 2.5, azp - iz0 * 0.42, yaw, 3.5, 5.0, 0.16, 0x2a2118);
+      for (const sideSign of [-1, 1] as const) {
+        putTrim(axp + tx * 2.05 * sideSign, 2.3, azp + tz * 2.05 * sideSign, yaw, 1.05, 5.4, 0.9, stone);
+        putTrim(axp + tx * 2.05 * sideSign, 0.22, azp + tz * 2.05 * sideSign, yaw, 1.35, 0.5, 1.15, 0x5c4a36);
+        putTrim(axp + tx * 2.05 * sideSign, 4.85, azp + tz * 2.05 * sideSign, yaw, 1.2, 0.35, 1.02, stoneLight);
+      }
+      // Segmented round arch (4 voussoirs + flush keystone).
       for (let k = 0; k < 5; k++) {
         const ang = (k / 4) * Math.PI;
         const along = Math.cos(ang) * 2.05;
-        const upArch = 5.1 + Math.sin(ang) * 1.75;
-        putTrim(axp + tx * along + ixA * 0.1, upArch, azp + tz * along + izA * 0.1, yaw, 1.55, 0.55, 0.95, stone, 0, ang - Math.PI / 2);
+        const upArch = 5.1 + Math.sin(ang) * 1.68;
+        if (k === 2) {
+          putTrim(axp, 6.3, azp, yaw, 0.78, 1.6, 1.06, stoneLight);
+        } else {
+          putTrim(axp + tx * along, upArch, azp + tz * along, yaw, 1.5, 0.55, 0.98, stone, 0, ang - Math.PI / 2);
+        }
       }
-      putTrim(axp + ixA * 0.05, 7.35, azp + izA * 0.05, yaw, 0.5, 0.9, 0.5, 0xd8b46a, 0, 0.78);
     }
     // Vertical house banners hanging from the eaves rail in FRONT of
     // the top tier (pitch-side), with >=0.55 m clearance from every
@@ -980,12 +1090,15 @@ export function hoopPass(
 }
 
 export function buildPitch(scene: Scene, renderer: THREE.WebGLRenderer): PitchVisual {
-  // Warm horizon-matched fog: distant hills and the bowl recede into
-  // the same amber haze as the sky (linear color; ACES compresses it).
-  scene.fog = new THREE.Fog(0xc8ad84, 85, 540);
+  // Blue-slate dusk fog with a warm undertone: distant hills recede
+  // into cool aerial perspective (heather/slate tones survive) instead
+  // of washing out to flat beige. Near/far pushed out so the castle
+  // and ridge ring keep their colour depth; the horizon skirt at
+  // ~720 m is still fully fogged before its edge can show.
+  scene.fog = new THREE.Fog(0x8d8fa0, 150, 720);
   scene.background = new THREE.Color(0x35425c);
 
-  const hemi = new THREE.HemisphereLight(0x93a7cc, 0x8a6a38, 0.72);
+  const hemi = new THREE.HemisphereLight(0x93a7cc, 0x4c5a3c, 0.72);
   scene.add(hemi);
   const sun = new THREE.DirectionalLight(0xffc878, 1.28);
   sun.position.copy(SUN_DIR).multiplyScalar(120);

@@ -65,11 +65,14 @@ export function terrainHeight(x: number, z: number): number {
     30 * Math.pow(0.5 + 0.5 * Math.sin(a * 5.0 + 0.55), 1.5)
     + 16 * Math.pow(0.5 + 0.5 * Math.sin(a * 9.0 + 1.8), 2.0)
     + 8 * Math.sin(a * 17.0 + 2.2);
-  h += smoothstep(360, 680, r) * (ridge + (fbm(x * 0.006, z * 0.006) - 0.5) * 22);
-  // Castle crag: organic bump with a gentle plateau at the anchor.
+  // Base lift keeps the ring above eye level in every azimuth, so the
+  // terrain silhouette always occludes the HDRI photo ground beyond it.
+  h += smoothstep(360, 680, r) * (16 + ridge + (fbm(x * 0.006, z * 0.006) - 0.5) * 16);
+  // Castle crag: broad organic bump the faceted rock pedestal grows
+  // out of — the terrain itself rises to meet the crag mid-slope.
   const cd = Math.hypot(x - CASTLE_ANCHOR.x, z - CASTLE_ANCHOR.z);
-  const crag = Math.exp(-(cd * cd) / (2 * 52 * 52));
-  h = h * (1 - crag * 0.55) + (7 + 5 * fbm(x * 0.02, z * 0.02)) * crag;
+  const crag = Math.exp(-(cd * cd) / (2 * 64 * 64));
+  h = h * (1 - crag * 0.62) + (10 + 6 * fbm(x * 0.02, z * 0.02)) * crag;
   // Loch basin (sunward glen): depress below water level inside.
   const ld = Math.hypot((x - LOCH_CENTER.x) / 1.25, z - LOCH_CENTER.y);
   const lochK = smoothstep(88, 38, ld);
@@ -94,30 +97,52 @@ export function buildTerrain(scene: Scene, sunDir: THREE.Vector3): TerrainVisual
   geo.computeVertexNormals();
   const nor = geo.attributes.normal as THREE.BufferAttribute;
   const col = new Float32Array(pos.count * 3);
-  const grass = new THREE.Color(0x51683c);
-  const heather = new THREE.Color(0x6b4a63);
-  const moss = new THREE.Color(0x3d6034);
-  const rock = new THREE.Color(0x7d7060);
-  const warm = new THREE.Color(0xb08a48);
+  // Scottish Highlands palette (deepened — no pale sand tones):
+  // dark emerald/mossy valleys, deep heather purple-brown mid-slopes,
+  // cool charcoal-slate rock on steep/high ground. `warm` is only a
+  // subtle golden-hour rim on sun-facing ridges, never a wash.
+  const grass = new THREE.Color(0x2f4d26);
+  const valley = new THREE.Color(0x1e3a22);
+  const heather = new THREE.Color(0x4e3045);
+  const heatherBrown = new THREE.Color(0x4a3423);
+  const moss = new THREE.Color(0x223d20);
+  const rock = new THREE.Color(0x454e57);
+  const rockLight = new THREE.Color(0x5d666f);
+  const warm = new THREE.Color(0xa87c44);
   const tmp = new THREE.Color();
+  const tmp2 = new THREE.Color();
   const N = new THREE.Vector3();
   for (let i = 0; i < pos.count; i++) {
     const x = pos.getX(i);
     const y = pos.getY(i);
     const z = pos.getZ(i);
+    const r = Math.hypot(x, z);
     N.set(nor.getX(i), nor.getY(i), nor.getZ(i));
     const slope = 1 - Math.max(0, N.y);
     const ndl = Math.max(0, N.dot(sunDir));
     const n = fbm(x * 0.02 + 9, z * 0.02);
     const n2 = fbm(x * 0.09 - 4, z * 0.09 + 7);
+    const n3 = fbm(x * 0.035 - 11, z * 0.035 + 3);
     tmp.copy(grass).lerp(moss, n);
-    if (n2 > 0.58) tmp.lerp(heather, Math.min(0.65, (n2 - 0.58) * 2.2) * smoothstep(95, 160, Math.hypot(x, z)));
-    if (slope > 0.28) tmp.lerp(rock, Math.min(1, (slope - 0.28) / 0.5));
-    if (y > 34) tmp.lerp(rock, Math.min(0.7, (y - 34) / 40));
-    tmp.lerp(warm, ndl * 0.16);
-    // Baked crevice AO in gullies / on the flat stadium apron ring.
-    const crev = N.y < 0.55 ? 0.74 : 1;
-    const ao = (0.72 + 0.28 * Math.min(1, Math.max(0, y + 0.45) / 6)) * crev;
+    // Dark emerald valley floors (the shadowed glens between hills).
+    const valleyK = (1 - smoothstep(0, 11, y)) * smoothstep(95, 170, r);
+    if (valleyK > 0) tmp.lerp(valley, valleyK * 0.6);
+    // Heather moor patches on the mid-slopes (deep purple-brown,
+    // with browner dry-grass patches breaking the pattern up).
+    const moor = smoothstep(95, 165, r) * smoothstep(-2, 6, y) * (1 - smoothstep(26, 42, y));
+    if (n2 > 0.52) tmp.lerp(heather, Math.min(0.78, (n2 - 0.52) * 2.6) * moor);
+    if (n3 > 0.62) tmp.lerp(heatherBrown, Math.min(0.35, (n3 - 0.62) * 2.4) * moor);
+    // Cool charcoal-slate rock wherever the ground steepens or rises
+    // to the ridges — replaces the old warm-brown rock colour.
+    if (slope > 0.1) tmp.lerp(rock, Math.min(0.88, (slope - 0.1) / 0.5));
+    if (y > 24) tmp.lerp(tmp2.copy(rock).lerp(rockLight, n), Math.min(0.85, (y - 24) / 38));
+    // Golden-hour rim: only sun-facing, sloping ridge faces catch it.
+    tmp.lerp(warm, ndl * Math.min(1, slope * 2.2) * smoothstep(22, 40, y) * 0.1);
+    // Baked crevice AO in gullies / on the flat stadium apron ring,
+    // plus low-frequency patch darkening so slopes never read smooth.
+    const crev = N.y < 0.55 ? 0.62 : 1;
+    const patch = 0.82 + 0.36 * n2;
+    const ao = (0.72 + 0.28 * Math.min(1, Math.max(0, y + 0.45) / 6)) * crev * patch;
     col[i * 3] = tmp.r * ao;
     col[i * 3 + 1] = tmp.g * ao;
     col[i * 3 + 2] = tmp.b * ao;
@@ -125,6 +150,9 @@ export function buildTerrain(scene: Scene, sunDir: THREE.Vector3): TerrainVisual
   geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
   const detail = pbrMaps('grass', 110);
   const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({
+    // Sage-cool tint counteracts the dry tan cast of the grass albedo
+    // at distance, so mipped detail stays moss-green, not beige.
+    color: 0x86a874,
     map: detail.map,
     normalMap: detail.normalMap,
     normalScale: new THREE.Vector2(0.55, 0.55),
@@ -143,8 +171,8 @@ export function buildTerrain(scene: Scene, sunDir: THREE.Vector3): TerrainVisual
   const water = new THREE.Mesh(
     new THREE.CircleGeometry(72, 40),
     new THREE.MeshStandardMaterial({
-      color: 0x33514e, roughness: 0.14, metalness: 0.05,
-      envMapIntensity: 1.25, transparent: true, opacity: 0.94,
+      color: 0x24383c, roughness: 0.22, metalness: 0.05,
+      envMapIntensity: 0.8, transparent: true, opacity: 0.94,
     }),
   );
   water.rotation.x = -Math.PI / 2;
@@ -157,7 +185,7 @@ export function buildTerrain(scene: Scene, sunDir: THREE.Vector3): TerrainVisual
   const rockGeo = new THREE.DodecahedronGeometry(1, 0);
   const rockMesh = new THREE.InstancedMesh(
     rockGeo,
-    new THREE.MeshStandardMaterial({ color: 0x77685a, roughness: 0.96, metalness: 0, envMapIntensity: 0.15 }),
+    new THREE.MeshStandardMaterial({ color: 0x59616a, roughness: 0.96, metalness: 0, envMapIntensity: 0.15 }),
     44,
   );
   const m = new THREE.Matrix4();

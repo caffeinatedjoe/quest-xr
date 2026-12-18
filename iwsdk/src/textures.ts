@@ -39,12 +39,25 @@ export type PbrMaps = {
 };
 
 // name: 'grass' | 'wood' | 'stone' | 'slate' | 'metal' | 'leather'
-export function pbrMaps(name: string, repeat = 1, withMetal = false): PbrMaps {
+// The shipped leather set has only normal + roughness files (no albedo
+// in public/assets/), so its albedo is never requested — callers use the
+// material base colour with the normal/roughness maps. `opts` lets a
+// caller skip maps it does not consume instead of uploading them.
+export function pbrMaps(
+  name: string,
+  repeat = 1,
+  withMetal = false,
+  opts: { albedo?: boolean; roughness?: boolean } = {},
+): PbrMaps {
   const out: PbrMaps = {
-    map: tex(`assets/${name}_albedo_512.webp`, true, repeat),
     normalMap: tex(`assets/${name}_normal_512.webp`, false, repeat),
-    roughnessMap: tex(`assets/${name}_rough_512.webp`, false, repeat),
   };
+  if (opts.albedo !== false && name !== 'leather') {
+    out.map = tex(`assets/${name}_albedo_512.webp`, true, repeat);
+  }
+  if (opts.roughness !== false) {
+    out.roughnessMap = tex(`assets/${name}_rough_512.webp`, false, repeat);
+  }
   if (withMetal) {
     out.metalnessMap = tex(`assets/${name}_metal_512.webp`, false, repeat);
   }

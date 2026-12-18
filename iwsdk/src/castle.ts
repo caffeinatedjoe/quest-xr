@@ -9,7 +9,7 @@ import { terrainHeight } from './terrain.js';
 import { pbrMaps } from './textures.js';
 
 const STONE = 0x8a8174;
-const ROCK = 0x5c5348;
+const ROCK = 0x6a655c;
 const SLATE = 0x3a4450;
 const SLATE_LIT = 0x6a7380;
 const WINDOW = 0xffc078;
@@ -61,11 +61,6 @@ function mergeParts(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
   out.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
   out.setAttribute('color', new THREE.BufferAttribute(col, 3));
   return out;
-}
-
-function hash01(i: number): number {
-  const x = Math.sin(i * 127.1 + 311.7) * 43758.5453;
-  return x - Math.floor(x);
 }
 
 function bakeLit(
@@ -157,31 +152,102 @@ function makeStoneTexture(): THREE.CanvasTexture {
   return t;
 }
 
-function craggyCliff(ax: number, az: number): THREE.BufferGeometry {
-  const geo = new THREE.BoxGeometry(1, 1, 1, 14, 9, 16);
+// Faceted crag pedestal: stacked elliptical rings tapering smoothly
+// from a broad buried base to the castle plateau — monotonic slope,
+// no vertical box sides, no flat overhang shelf. Trig-noise radial
+// displacement (slow with height, so facets stay planar, not ledgy)
+// plus flat-shaded normals give multi-faceted Highland rock. The
+// broad base is buried well below terrainHeight() so the crag grows
+// out of the sculpted hill and meets it along a natural slope line.
+function cragPedestal(
+  cx: number, cz: number, baseY: number, topY: number,
+  rx: number, rz: number, seed: number, radial: number,
+  baseK: number, topK: number,
+): THREE.BufferGeometry {
+  const ringTs = [0, 0.16, 0.32, 0.47, 0.61, 0.73, 0.83, 0.91, 0.97, 1];
+  const uScale = (2 * Math.PI * rx) / 9; // stone tile every ~9 m
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const ringPoint = (t: number, j: number): [number, number, number] => {
+    const th = (j / radial) * Math.PI * 2;
+    const y = baseY + (topY - baseY) * t;
+    const taper = baseK + (topK - baseK) * Math.pow(t, 0.78);
+    const jag = 0.6 + 0.4 * (1 - t);
+    const nse = 1 + jag * (
+      0.13 * Math.sin(3 * th + seed + t * 1.4)
+      + 0.08 * Math.sin(6 * th - seed * 1.7 - t * 2.0)
+      + 0.045 * Math.sin(11 * th + seed * 2.3 + t * 3.1)
+    );
+    return [
+      cx + Math.cos(th) * rx * taper * nse,
+      y,
+      cz + Math.sin(th) * rz * taper * nse,
+    ];
+  };
+  const ringUv = (t: number, j: number): [number, number] => {
+    const y = baseY + (topY - baseY) * t;
+    return [(j / radial) * uScale, y / 9];
+  };
+  const tri = (
+    a: [number, number, number], ua: [number, number],
+    b: [number, number, number], ub: [number, number],
+    c: [number, number, number], uc: [number, number],
+  ) => {
+    positions.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
+    uvs.push(ua[0], ua[1], ub[0], ub[1], uc[0], uc[1]);
+  };
+  for (let ri = 0; ri < ringTs.length - 1; ri++) {
+    const t0 = ringTs[ri]!;
+    const t1 = ringTs[ri + 1]!;
+    for (let j = 0; j < radial; j++) {
+      const a = ringPoint(t0, j);
+      const b = ringPoint(t0, j + 1);
+      const c = ringPoint(t1, j + 1);
+      const d = ringPoint(t1, j);
+      const ua = ringUv(t0, j);
+      const ub = ringUv(t0, j + 1);
+      const uc = ringUv(t1, j + 1);
+      const ud = ringUv(t1, j);
+      tri(a, ua, d, ud, b, ub);
+      tri(b, ub, d, ud, c, uc);
+    }
+  }
+  // Slightly domed plateau cap (buildings at top=33 sit into it).
+  const center: [number, number, number] = [cx, topY + 0.8, cz];
+  const centerUv: [number, number] = [uScale / 2, (topY + 0.8) / 9];
+  const tTop = ringTs[ringTs.length - 1]!;
+  for (let j = 0; j < radial; j++) {
+    tri(ringPoint(tTop, j), ringUv(tTop, j), center, centerUv, ringPoint(tTop, j + 1), ringUv(tTop, j + 1));
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(positions), 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(uvs), 2));
+  geo.computeVertexNormals();
+  return geo;
+}
+
+// Per-vertex rocky variation on already-baked colours: patchy light/
+// dark facets, cool slate toward the top, mossy green toward the
+// buried base so the crag blends into the Highland hillside.
+function varyRock(geo: THREE.BufferGeometry, seed: number): THREE.BufferGeometry {
   const pos = geo.attributes.position as THREE.BufferAttribute;
+  const col = geo.attributes.color as THREE.BufferAttribute;
   for (let i = 0; i < pos.count; i++) {
     const x = pos.getX(i);
     const y = pos.getY(i);
     const z = pos.getZ(i);
-    const n = hash01(i * 1.7 + 3.3);
-    const n2 = hash01(i * 4.1 + 8);
-    // Taper toward a prow facing the pitch (+Z) and flare the base.
-    const prow = 1 + Math.max(0, z) * 0.22;
-    const base = 1.08 - y * 0.16;
-    let px = x * base * (0.92 + n * 0.14);
-    let py = y;
-    let pz = z * prow * (0.9 + n2 * 0.12);
-    if (y > 0.28) {
-      px += (n - 0.5) * 0.08;
-      pz += (n2 - 0.5) * 0.07;
-    }
-    pos.setXYZ(i, px, py, pz);
+    const n = 0.5 + 0.5 * Math.sin(x * 0.31 + seed * 3.1) * Math.sin(z * 0.27 - seed * 1.3)
+      + 0.25 * Math.sin((x + z) * 0.11 + seed);
+    const scalar = 0.72 + 0.55 * Math.min(1, Math.max(0, n));
+    const highK = Math.max(0, Math.min(1, (y - 16) / 18));
+    const lowK = Math.max(0, Math.min(0.6, (10 - y) / 20));
+    const mr = (1 - 0.12 * highK - 0.18 * lowK) * scalar;
+    const mg = (1 - 0.03 * highK + 0.06 * lowK) * scalar;
+    const mb = (1 + 0.14 * highK - 0.28 * lowK) * scalar;
+    col.setXYZ(i, col.getX(i) * mr, col.getY(i) * mg, col.getZ(i) * mb);
   }
-  geo.computeVertexNormals();
-  // Base buried well below terrainHeight() so the crag grows out of
-  // the sculpted hill — never a floating box.
-  return xform(geo, ax + 4, 2, az + 6, 0, 0.12, 0, 52, 66, 64);
+  col.needsUpdate = true;
+  return geo;
 }
 
 function battlements(
@@ -240,11 +306,14 @@ export function buildCastle(scene: Scene, sunDir: THREE.Vector3): CastleVisual {
   const roofs: THREE.BufferGeometry[] = [];
   const windows: THREE.BufferGeometry[] = [];
 
-  // Craggy promontory + extra outcrops.
-  stone.push(bakeLit(craggyCliff(ax, az), ROCK, sunDir, { yRef: 0, yRange: 36, rim: 0.2, crevice: 0.62 }));
-  stone.push(bakeLit(xform(new THREE.ConeGeometry(14, 22, 7, 3), ax - 18, 10, az + 22, 0.15, 0.4, 0.05, 1.1, 1, 0.8), ROCK, sunDir, { yRef: 0, yRange: 28, crevice: 0.7 }));
-  stone.push(bakeLit(xform(new THREE.ConeGeometry(11, 18, 6, 2), ax + 22, 8, az + 8, -0.1, -0.3, 0.1, 1, 1, 0.85), ROCK, sunDir, { yRef: 0, yRange: 24, crevice: 0.7 }));
-  stone.push(bakeLit(box(18, 8, 16, ax + 6, 4, az + 28, 0.08, 0.2, -0.04), ROCK, sunDir, { yRef: 0, yRange: 20 }));
+  // Craggy promontory: main tapered pedestal + lower faceted spurs
+  // shouldering out of its slopes (all merged into the stone draw).
+  const rockOpts = { yRef: 0, yRange: 36, rim: 0.2, crevice: 0.62 };
+  stone.push(varyRock(bakeLit(cragPedestal(ax + 2, az - 2, -18, 33.2, 44, 37, 1.7, 22, 1.52, 0.78), ROCK, sunDir, rockOpts), 1.7));
+  stone.push(varyRock(bakeLit(cragPedestal(ax - 26, az + 26, -14, 15, 17, 14, 4.2, 14, 1.4, 0.22), ROCK, sunDir, rockOpts), 4.2));
+  stone.push(varyRock(bakeLit(cragPedestal(ax + 32, az + 24, -14, 12, 15, 12, 8.9, 14, 1.4, 0.22), ROCK, sunDir, rockOpts), 8.9));
+  stone.push(varyRock(bakeLit(cragPedestal(ax + 36, az - 14, -16, 18, 18, 15, 2.6, 14, 1.4, 0.22), ROCK, sunDir, rockOpts), 2.6));
+  stone.push(varyRock(bakeLit(cragPedestal(ax - 6, az + 58, -12, 14, 20, 13, 6.1, 14, 1.35, 0.25), ROCK, sunDir, rockOpts), 6.1));
 
   // Arched viaduct from the valley up to the gate (pitch side, −X).
   const vx0 = ax - 36;
