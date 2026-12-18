@@ -1,14 +1,20 @@
 // pitch.ts — the Quidditch pitch, film look (procedural, no film assets):
-// striped grass oval, tiered wooden stands with bench rows, railings,
-// support posts and large hanging house-colour banners, four TALL corner
-// towers with long drapes, conical roofs and spectator platforms, golden
+// striped grass oval, tiered wooden stands with timber framing, eaves,
+// house trim bands, grand entry arches, railings, support posts and
+// hanging house-colour banners, four TALL corner towers with corbels,
+// stepped roofs, gold spires, GPU pennants and long drapes, golden
 // hoops on very tall poles, a golden-hour sky dome (warm horizon, sun
-// disc, drifting procedural clouds) and hazy distant Highland hills.
+// disc, drifting procedural clouds) and a layered Highland vista
+// (sculpted mountain ring, foothills, instanced pine belts).
 // Everything repeated is InstancedMesh. Quest 2: no post process, no
 // shadow maps, no extra per-frame passes.
 
 import * as THREE from '@iwsdk/core';
 import type { Scene, Group, Mesh, InstancedMesh } from '@iwsdk/core';
+import { buildVista, VISTA_APRON_RADIUS } from './vista.js';
+import type { VistaVisual } from './vista.js';
+import { buildCastle } from './castle.js';
+import type { CastleVisual } from './castle.js';
 
 export const PITCH_LENGTH = 120; // long axis (x), metres
 export const PITCH_WIDTH = 45; // short axis (z), metres
@@ -507,9 +513,10 @@ function buildHoops(scene: Scene): Group {
 }
 
 // Tiered wooden stands: plank-textured tier blocks with baked vertex AO,
-// bench seats/backs, support posts and top-rail railings (all trim in ONE
-// unit-box InstancedMesh with per-instance colour), plus large hanging
-// house banners as real notched geometry, GPU-waved, no alphaTest.
+// bench seats/backs, support posts, railings, timber framing, eaves and
+// entry arches (all trim in ONE unit-box InstancedMesh with per-instance
+// colour), plus large hanging house banners as real notched geometry,
+// GPU-waved, no alphaTest.
 function buildStands(scene: Scene): { blocks: InstancedMesh; banners: InstancedMesh } {
   const segments = 44;
   const tiers = 4;
@@ -519,7 +526,8 @@ function buildStands(scene: Scene): { blocks: InstancedMesh; banners: InstancedM
     map: makeWoodPlankTexture(), roughness: 0.92, vertexColors: true,
   });
   const blocks = new THREE.InstancedMesh(blockGeo, blockMat, segments * tiers);
-  const trimCount = segments * tiers * 4 + segments * 7;
+  // benches/posts/rails + rear timber/braces/eaves/bands + 8 entry arches.
+  const trimCount = segments * tiers * 4 + segments * 16 + 64;
   const trimGeo = new THREE.BoxGeometry(1, 1, 1);
   bakeVertexAO(trimGeo, 'box');
   const trim = new THREE.InstancedMesh(
@@ -549,9 +557,22 @@ function buildStands(scene: Scene): { blocks: InstancedMesh; banners: InstancedM
   let bi = 0;
   let ti = 0;
   let ni = 0;
-  const putTrim = (x: number, y: number, z: number, yaw: number, sx: number, sy: number, sz: number, hex: number) => {
+  const qLocal = new THREE.Quaternion();
+  const putTrim = (
+    x: number, y: number, z: number, yaw: number,
+    sx: number, sy: number, sz: number, hex: number,
+    rx = 0, rz = 0,
+  ) => {
     e.set(0, yaw, 0);
     q.setFromEuler(e);
+    if (rx !== 0) {
+      qLocal.setFromAxisAngle(new THREE.Vector3(1, 0, 0), rx);
+      q.multiply(qLocal);
+    }
+    if (rz !== 0) {
+      qLocal.setFromAxisAngle(new THREE.Vector3(0, 0, 1), rz);
+      q.multiply(qLocal);
+    }
     p.set(x, y, z);
     s.set(sx, sy, sz);
     m.compose(p, q, s);
@@ -604,6 +625,47 @@ function buildStands(scene: Scene): { blocks: InstancedMesh; banners: InstancedM
     putTrim(cxTop + ixTop * 1.25, railY + 0.32, czTop + izTop * 1.25, yaw, 7.7, 0.07, 0.07, 0x2f2a24);
     for (const off of [-3.4, -1.7, 0, 1.7, 3.4]) {
       putTrim(cxTop + ixTop * 1.25 + tx * off, railY + 0.31, czTop + izTop * 1.25 + tz * off, yaw, 0.09, 0.64, 0.09, 0x3a3227);
+    }
+    // Rear timber posts, diagonal cross-bracing, overhanging eaves, and
+    // a house-colour trim band around the outer bowl.
+    const pairBand = HOUSE_PAIRS[i % 4]!;
+    for (const sideSign of [-1, 1] as const) {
+      putTrim(
+        cxTop - ixTop * 1.42 + tx * 3.15 * sideSign, 3.55, czTop - izTop * 1.42 + tz * 3.15 * sideSign,
+        yaw, 0.28, 7.1, 0.28, 0x4a3018,
+      );
+      putTrim(
+        cxTop - ixTop * 1.38 + tx * 2.45 * sideSign, 3.5, czTop - izTop * 1.38 + tz * 2.45 * sideSign,
+        yaw, 0.14, 6.4, 0.14, 0x54381f, 0.58 * sideSign, 0,
+      );
+    }
+    putTrim(cxTop - ixTop * 0.12, railY + 1.08, czTop - izTop * 0.12, yaw, 8.05, 0.16, 2.35, 0x5c3e24);
+    putTrim(cxTop - ixTop * 1.22, railY + 0.92, czTop - izTop * 1.22, yaw, 8.05, 0.36, 0.2, 0x4a3018);
+    const fBand = 1.16 + 2 * 0.055;
+    const cxBand = ca * (PITCH_LENGTH / 2) * fBand;
+    const czBand = sa * ((PITCH_WIDTH / 2) * fBand + 2 * 1.1);
+    const hlBand = Math.hypot(cxBand, czBand) || 1;
+    const ixBand = -cxBand / hlBand;
+    const izBand = -czBand / hlBand;
+    putTrim(
+      cxBand - ixBand * 1.22, 3.82, czBand - izBand * 1.22,
+      yaw, 7.5, 0.26, 0.18, pairBand[0],
+    );
+    // Grand entry arches at eight bowl gates (pitch-facing, low flight).
+    if (i % 6 === 0) {
+      const fA = 1.095;
+      const axp = ca * (PITCH_LENGTH / 2) * fA;
+      const azp = sa * ((PITCH_WIDTH / 2) * fA);
+      const hlA = Math.hypot(axp, azp) || 1;
+      const ixA = -axp / hlA;
+      const izA = -azp / hlA;
+      const stone = 0x6e5a44;
+      putTrim(axp + tx * 2.05 + ixA * 0.15, 2.55, azp + tz * 2.05 + izA * 0.15, yaw, 0.74, 5.1, 0.74, stone);
+      putTrim(axp - tx * 2.05 + ixA * 0.15, 2.55, azp - tz * 2.05 + izA * 0.15, yaw, 0.74, 5.1, 0.74, stone);
+      putTrim(axp + ixA * 0.1, 5.25, azp + izA * 0.1, yaw, 4.7, 0.62, 0.95, 0x5c4a36);
+      putTrim(axp + tx * 1.05, 6.4, azp + tz * 1.05, yaw, 2.55, 0.48, 0.48, stone, 0, 0.56);
+      putTrim(axp - tx * 1.05, 6.4, azp - tz * 1.05, yaw, 2.55, 0.48, 0.48, stone, 0, -0.56);
+      putTrim(axp + ixA * 0.05, 7.05, azp + izA * 0.05, yaw, 1.35, 1.55, 0.22, pairBand[0]);
     }
     // Two large banners draped over the tier steps: top edge at the
     // top rail, bottom edge at the first tier's front face, tilted to
@@ -667,10 +729,10 @@ function buildStands(scene: Scene): { blocks: InstancedMesh; banners: InstancedM
   return { blocks, banners };
 }
 
-// Four TALL corner towers (~34 m to the finial, stands top out ~7 m):
-// tapered stone-textured levels, an open spectator platform with
-// parapet and corner posts, a conical roof with gold finial, and long
-// pointed house-colour drapes down the two pitch-facing sides.
+// Four TALL corner towers (~40 m to the spire, stands top out ~7 m):
+// tapered stone-textured levels, corbels, buttress trim, an open
+// spectator platform, stepped conical roofs, a tall gold spire, GPU
+// pennants (same cloth wave as house drapes), and long pointed drapes.
 function buildTowers(scene: Scene): { boxes: InstancedMesh; drapes: InstancedMesh } {
   const geo = new THREE.BoxGeometry(4.6, 1, 4.6);
   const mat = new THREE.MeshStandardMaterial({ map: makeStoneTexture(), roughness: 0.95 });
@@ -679,19 +741,26 @@ function buildTowers(scene: Scene): { boxes: InstancedMesh; drapes: InstancedMes
   ];
   const levels = 11;
   const levelH = 2.4;
-  const perTower = levels + 1 + 4 + 4;
+  const perTower = levels + 1 + 4 + 4 + 4 + 4 + 4;
   const boxes = new THREE.InstancedMesh(geo, mat, corners.length * perTower);
-  const roofGeo = new THREE.ConeGeometry(3.9, 3.6, 16);
+  const roofGeo = new THREE.ConeGeometry(3.9, 2.6, 16);
   const roofMat = new THREE.MeshStandardMaterial({ color: 0x39414c, roughness: 0.8 });
-  const roofs = new THREE.InstancedMesh(roofGeo, roofMat, corners.length);
+  const roofs = new THREE.InstancedMesh(roofGeo, roofMat, corners.length * 3);
   const finialMat = new THREE.MeshStandardMaterial({
     color: 0xe6b84f, metalness: 1.0, roughness: 0.24,
     envMapIntensity: 1.35, emissive: 0x2a1d00, emissiveIntensity: 0.22,
   });
-  const finials = new THREE.InstancedMesh(new THREE.SphereGeometry(0.4, 12, 10), finialMat, corners.length);
+  const finials = new THREE.InstancedMesh(new THREE.ConeGeometry(0.28, 4.8, 10), finialMat, corners.length);
+  const towerFabric = makeFabricTexture(256, 512);
+  const towerCloth = makeClothMaterial(towerFabric, 0.26);
   const drapes = new THREE.InstancedMesh(
     makeFlagGeometry(4.9, 19, 8, 14, 'point'),
-    makeClothMaterial(makeFabricTexture(256, 512), 0.28),
+    towerCloth,
+    corners.length * 2,
+  );
+  const pennants = new THREE.InstancedMesh(
+    makeFlagGeometry(1.5, 2.6, 6, 8, 'point'),
+    towerCloth,
     corners.length * 2,
   );
   const m = new THREE.Matrix4();
@@ -701,6 +770,8 @@ function buildTowers(scene: Scene): { boxes: InstancedMesh; drapes: InstancedMes
   const topY = levels * levelH; // 26.4
   let idx = 0;
   let di = 0;
+  let pi = 0;
+  let ri = 0;
   corners.forEach(([cx, cz], ci) => {
     for (let lvl = 0; lvl < levels; lvl++) {
       const w = 1 - lvl * 0.035;
@@ -729,31 +800,80 @@ function buildTowers(scene: Scene): { boxes: InstancedMesh; drapes: InstancedMes
       m.setPosition(cx + ox, topY + 1.0 + 1.4, cz + oz);
       boxes.setMatrixAt(idx++, m);
     }
-    // Roof + finial.
+    // Corbels under the platform (stone brackets).
+    for (const [ox, oz] of [[-2.4, -2.4], [2.4, -2.4], [-2.4, 2.4], [2.4, 2.4]] as [number, number][]) {
+      m.makeScale(0.7 / 4.6, 1.5, 0.7 / 4.6);
+      m.setPosition(cx + ox, topY - 0.55, cz + oz);
+      boxes.setMatrixAt(idx++, m);
+    }
+    // Ground-to-mid buttress trim on the four corners.
+    for (const [ox, oz] of [[-2.9, -2.9], [2.9, -2.9], [-2.9, 2.9], [2.9, 2.9]] as [number, number][]) {
+      m.makeScale(0.85 / 4.6, 11.5, 0.85 / 4.6);
+      m.setPosition(cx + ox, 5.8, cz + oz);
+      boxes.setMatrixAt(idx++, m);
+    }
+    // Mid-height cornice ring.
+    const cyMid = 14.4;
+    const cornice: [number, number, number, number][] = [
+      [0, -2.5, 5.4, 0.35], [0, 2.5, 5.4, 0.35], [-2.5, 0, 0.35, 5.4], [2.5, 0, 0.35, 5.4],
+    ];
+    for (const [ox, oz, sx, sz] of cornice) {
+      m.makeScale(sx / 4.6, 0.7, sz / 4.6);
+      m.setPosition(cx + ox, cyMid, cz + oz);
+      boxes.setMatrixAt(idx++, m);
+    }
+    // Stepped conical roofs + taller gold spire.
+    const ident = new THREE.Vector3(1, 1, 1);
     m.makeScale(1, 1, 1);
-    m.setPosition(cx, topY + 3.6 + 1.8, cz);
-    roofs.setMatrixAt(ci, m);
-    m.setPosition(cx, topY + 3.6 + 3.8, cz);
+    m.setPosition(cx, topY + 2.9, cz);
+    roofs.setMatrixAt(ri++, m);
+    m.makeScale(0.72, 0.88, 0.72);
+    m.setPosition(cx, topY + 4.55, cz);
+    roofs.setMatrixAt(ri++, m);
+    m.makeScale(0.48, 0.72, 0.48);
+    m.setPosition(cx, topY + 5.95, cz);
+    roofs.setMatrixAt(ri++, m);
+    m.makeScale(1, 1, 1);
+    m.setPosition(cx, topY + 9.1, cz);
     finials.setMatrixAt(ci, m);
-    // Long drapes on the two sides facing the pitch (axis faces toward
-    // the centre in x and in z).
+    // Long drapes on the two sides facing the pitch.
     const sx = cx > 0 ? -1 : 1;
     const sz = cz > 0 ? -1 : 1;
     const drapeY = 16.5;
     e.set(0, Math.atan2(sx, 0), 0);
     q.setFromEuler(e);
-    m.compose(new THREE.Vector3(cx + sx * 2.25, drapeY, cz), q, new THREE.Vector3(1, 1, 1));
+    m.compose(new THREE.Vector3(cx + sx * 2.25, drapeY, cz), q, ident);
     drapes.setMatrixAt(di, m);
     drapes.setColorAt(di, col.setHex(HOUSE_PAIRS[ci % 4]![0]));
     di++;
     e.set(0, Math.atan2(0, sz), 0);
     q.setFromEuler(e);
-    m.compose(new THREE.Vector3(cx, drapeY, cz + sz * 2.25), q, new THREE.Vector3(1, 1, 1));
+    m.compose(new THREE.Vector3(cx, drapeY, cz + sz * 2.25), q, ident);
     drapes.setMatrixAt(di, m);
     drapes.setColorAt(di, col.setHex(HOUSE_PAIRS[ci % 4]![0]));
     di++;
+    // GPU pennants flying from the outer corner posts (real tapered
+    // geometry, same uTime cloth wave, no alphaTest).
+    const ox = cx > 0 ? 1 : -1;
+    const oz = cz > 0 ? 1 : -1;
+    e.set(0, Math.atan2(ox, 0), 0);
+    q.setFromEuler(e);
+    m.compose(new THREE.Vector3(cx + ox * 3.55, topY + 3.6, cz + oz * 1.1), q, ident);
+    pennants.setMatrixAt(pi, m);
+    pennants.setColorAt(pi, col.setHex(HOUSE_PAIRS[ci % 4]![1]));
+    pi++;
+    e.set(0, Math.atan2(0, oz), 0);
+    q.setFromEuler(e);
+    m.compose(new THREE.Vector3(cx + ox * 1.1, topY + 3.6, cz + oz * 3.55), q, ident);
+    pennants.setMatrixAt(pi, m);
+    pennants.setColorAt(pi, col.setHex(HOUSE_PAIRS[ci % 4]![0]));
+    pi++;
   });
-  for (const im of [boxes, roofs, finials, drapes] as InstancedMesh[]) {
+  boxes.count = idx;
+  roofs.count = ri;
+  drapes.count = di;
+  pennants.count = pi;
+  for (const im of [boxes, roofs, finials, drapes, pennants] as InstancedMesh[]) {
     im.instanceMatrix.needsUpdate = true;
     if (im.instanceColor) im.instanceColor.needsUpdate = true;
     scene.add(im);
@@ -761,59 +881,13 @@ function buildTowers(scene: Scene): { boxes: InstancedMesh; drapes: InstancedMes
   return { boxes, drapes };
 }
 
-// Distant Highland hills and mountains: two hazy rings of smooth cones,
-// colours close to the fog/mist so they read as atmospheric ranges, not
-// pyramids. One InstancedMesh.
-function buildHills(scene: Scene): InstancedMesh {
-  const geo = new THREE.ConeGeometry(1, 1, 24, 3);
-  // Jitter ring vertices (deterministic) so silhouettes read as ridged
-  // ranges, not smooth pyramids.
-  const posAttr = geo.attributes.position as THREE.BufferAttribute;
-  for (let vi = 0; vi < posAttr.count; vi++) {
-    const vx = posAttr.getX(vi);
-    const vy = posAttr.getY(vi);
-    const vz = posAttr.getZ(vi);
-    const hsh = Math.sin(vi * 127.1) * 43758.5453;
-    const jr = (hsh - Math.floor(hsh) - 0.5) * 0.35 * (0.5 - Math.abs(vy));
-    const rl = Math.hypot(vx, vz);
-    if (rl > 0.01) {
-      const k = 1 + jr;
-      posAttr.setX(vi, vx * k);
-      posAttr.setZ(vi, vz * k);
-    }
-  }
-  geo.computeVertexNormals();
-  const mat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1, flatShading: true });
-  const hills = new THREE.InstancedMesh(geo, mat, 26);
-  const m = new THREE.Matrix4();
-  const q = new THREE.Quaternion();
-  const col = new THREE.Color();
-  for (let i = 0; i < 26; i++) {
-    const a = (i / 26) * Math.PI * 2 + (i % 3) * 0.06;
-    const far = i % 2 === 0;
-    const r = far ? 330 + (i % 3) * 12 : 250 + (i % 4) * 14;
-    const w = far ? 105 + (i % 5) * 22 : 65 + (i % 5) * 16;
-    const h = far ? 44 + (i % 4) * 11 : 24 + (i % 4) * 8;
-    q.setFromAxisAngle(new THREE.Vector3(0, 1, 0), i * 1.37);
-    m.compose(
-      new THREE.Vector3(Math.cos(a) * r, h / 2 - 3, Math.sin(a) * r), q,
-      new THREE.Vector3(w, h, w * 0.75),
-    );
-    hills.setMatrixAt(i, m);
-    hills.setColorAt(i, col.setHSL(0.37, 0.22, far ? 0.24 + (i % 3) * 0.02 : 0.18 + (i % 4) * 0.02));
-  }
-  hills.instanceMatrix.needsUpdate = true;
-  if (hills.instanceColor) hills.instanceColor.needsUpdate = true;
-  scene.add(hills);
-  return hills;
-}
-
 export type PitchVisual = {
   field: Mesh;
   hoops: Group;
   stands: { blocks: InstancedMesh; banners: InstancedMesh };
   towers: { boxes: InstancedMesh; drapes: InstancedMesh };
-  hills: InstancedMesh;
+  vista: VistaVisual;
+  castle: CastleVisual;
   update: (time: number) => void;
 };
 
@@ -832,7 +906,7 @@ export function buildPitch(scene: Scene, renderer: THREE.WebGLRenderer): PitchVi
   scene.add(makeSkyDome());
   bakeGoldenHourEnvironment(scene, renderer);
 
-  const apronGeo = new THREE.CircleGeometry(430, 40);
+  const apronGeo = new THREE.CircleGeometry(VISTA_APRON_RADIUS, 48);
   bakeVertexAO(apronGeo, 'apron');
   const apron = new THREE.Mesh(
     apronGeo,
@@ -853,9 +927,10 @@ export function buildPitch(scene: Scene, renderer: THREE.WebGLRenderer): PitchVi
   const hoops = buildHoops(scene);
   const stands = buildStands(scene);
   const towers = buildTowers(scene);
-  const hills = buildHills(scene);
+  const vista = buildVista(scene, SUN_DIR);
+  const castle = buildCastle(scene, SUN_DIR);
   return {
-    field, hoops, stands, towers, hills,
+    field, hoops, stands, towers, vista, castle,
     update(time: number) {
       for (let i = 0; i < timeUniforms.length; i++) timeUniforms[i]!.value = time;
     },

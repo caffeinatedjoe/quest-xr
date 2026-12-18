@@ -35,6 +35,8 @@ const CANVAS_TEXTURES = [
   [128, 128], // snitch glow
   [256, 256], // comfort vignette
   [512, 128], // broom wood grain (hero ash/mahogany)
+  [2048, 512], // highland mountain/loch backdrop (seamless 360°)
+  [512, 512], // castle ashlar stone
 ];
 const textureMemMb = CANVAS_TEXTURES.reduce((a, [w, h]) => a + w * h * 4 * (4 / 3), 0) / 1048576;
 
