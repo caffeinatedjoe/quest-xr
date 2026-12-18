@@ -2,7 +2,8 @@
 // striped grass oval, tiered wooden stands with timber framing, eaves,
 // house trim bands, grand entry arches, railings, support posts and
 // hanging house-colour banners, GPU-swaying house-colour crowd on the
-// bench rows, four TALL corner towers with corbels,
+// bench rows, a distant Highlands dragon circling the castle cliffs,
+// four TALL corner towers with corbels,
 // stepped roofs, gold spires, GPU pennants and long drapes, golden
 // hoops on very tall poles, a golden-hour sky dome (warm horizon, sun
 // disc, drifting procedural clouds) and a layered Highland vista
@@ -18,6 +19,8 @@ import { buildCastle } from './castle.js';
 import type { CastleVisual } from './castle.js';
 import { buildCrowd } from './crowd.js';
 import type { CrowdVisual } from './crowd.js';
+import { buildDragon } from './dragon.js';
+import type { DragonVisual } from './dragon.js';
 
 export const PITCH_LENGTH = 120; // long axis (x), metres
 export const PITCH_WIDTH = 45; // short axis (z), metres
@@ -892,6 +895,7 @@ export type PitchVisual = {
   vista: VistaVisual;
   castle: CastleVisual;
   crowd: CrowdVisual;
+  dragon: DragonVisual;
   update: (time: number) => void;
 };
 
@@ -960,11 +964,13 @@ export function buildPitch(scene: Scene, renderer: THREE.WebGLRenderer): PitchVi
   crowd.mesh.castShadow = false;
   crowd.mesh.receiveShadow = false;
   scene.add(crowd.mesh);
+  const dragon = buildDragon(scene, SUN_DIR);
   return {
-    field, hoops, stands, towers, vista, castle, crowd,
+    field, hoops, stands, towers, vista, castle, crowd, dragon,
     update(time: number) {
       for (let i = 0; i < timeUniforms.length; i++) timeUniforms[i]!.value = time;
       crowd.update(time);
+      dragon.update(time);
     },
   };
 }
