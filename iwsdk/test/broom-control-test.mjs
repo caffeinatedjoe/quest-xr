@@ -16,7 +16,8 @@ check("config pivot ratio 0.50", cfg.pivotHeightRatio === 0.50);
 check("config caps: 14 m/s, 120 deg/s turn, boost 4", cfg.maxSpeedMps === 14 && cfg.maxTurnDegPerSec === 120 && cfg.triggerBoostMaxMps === 4);
 check("config grab-relative extras (deadzone 6 cm, full 30 cm)", cfg.reachDeadzoneM === 0.06 && cfg.reachFullExtraM === 0.30);
 check("config yaw deadzone/sat for unmistakable steer", cfg.yawDeadzoneDeg === 5 && cfg.yawSaturateDeg === 32);
-check("config pitch deadzone still widened for Quest 2 hand noise", cfg.pitchDeadzoneDeg === 8);
+check("config pitch is modest ΔY (3 cm deadzone, 10 cm saturate)", cfg.pitchDeadzoneM === 0.03 && cfg.pitchSaturateM === 0.10 && cfg.pitchSaturateDeg === 35);
+check("config pitch hover floor lets you dive without full speed", cfg.pitchHoverSpeedMps === 5);
 check("config steer retarget is not wider than the yaw deadzone", cfg.steerRetargetDeadzoneDeg <= cfg.yawDeadzoneDeg);
 check("config pivot unsmoothed in local space", cfg.pivotSmoothTauSec === 0);
 check("config release hold covers ~13 frames at 72 Hz", cfg.releaseHoldSec === 0.18);
@@ -184,15 +185,16 @@ function dirFromYawPitch(yawDeg, pitchDeg = 0, len = 0.6) {
   check("large yaw offset saturates at max turn", sat.turnRateDegPerSec === cfg.maxTurnDegPerSec, r3(sat.turnRateDegPerSec));
 }
 
-// --- Up / down of grab pose: pitch ---
+// --- Up / down of grab pose: pitch is body-local ΔY, not elevation ---
 {
   const grabGrip = dirFromYawPitch(0, 8, 0.55);
   const session = grabAt(grabGrip);
-  const up = evaluate(session, dirFromYawPitch(0, 8 + 20, 0.55));
-  const down = evaluate(session, dirFromYawPitch(0, 8 - 20, 0.55));
-  check("raising hand vs grab pose -> climb pitch", up.pitchDeg > 0 && near(up.pitchDeg, 20, 1e-6), r3(up.pitchDeg));
-  check("lowering hand vs grab pose -> dive pitch", down.pitchDeg < 0 && near(down.pitchDeg, -20, 1e-6), r3(down.pitchDeg));
-  const steep = evaluate(session, dirFromYawPitch(0, 8 + 70, 0.55));
+  const up = evaluate(session, { x: grabGrip.x, y: grabGrip.y + 0.08, z: grabGrip.z });
+  const down = evaluate(session, { x: grabGrip.x, y: grabGrip.y - 0.08, z: grabGrip.z });
+  check("raising hand vs grab pose -> climb pitch", up.pitchDeg > 0, r3(up.pitchDeg));
+  check("lowering hand vs grab pose -> dive pitch", down.pitchDeg < 0, r3(down.pitchDeg));
+  check("equal raise/lower give equal |pitch| (ΔY mapping)", near(up.pitchDeg, -down.pitchDeg, 1e-6), `${r3(up.pitchDeg)} vs ${r3(down.pitchDeg)}`);
+  const steep = evaluate(session, { x: grabGrip.x, y: grabGrip.y + 0.30, z: grabGrip.z });
   check("pitch offset clamps at saturation", steep.pitchDeg === cfg.pitchSaturateDeg, r3(steep.pitchDeg));
 }
 
@@ -204,8 +206,8 @@ function dirFromYawPitch(yawDeg, pitchDeg = 0, len = 0.6) {
   check("yaw offset inside deadzone -> no turn", smallYaw.turnRateDegPerSec === 0, r3(smallYaw.yawErrorDeg));
   const justOut = evaluate(session, dirFromYawPitch(10, 0, 0.55));
   check("yaw just outside deadzone -> gentle proportional turn", justOut.turnRateDegPerSec > 10 && justOut.turnRateDegPerSec < 40, r3(justOut.turnRateDegPerSec));
-  const smallPitch = evaluate(session, dirFromYawPitch(0, 4, 0.55));
-  check("pitch offset inside deadzone -> 0", smallPitch.pitchDeg === 0, r3(smallPitch.pitchDeg));
+  const smallPitch = evaluate(session, { x: grabGrip.x, y: grabGrip.y + 0.02, z: grabGrip.z });
+  check("pitch ΔY inside 3 cm deadzone -> 0", smallPitch.pitchDeg === 0, r3(smallPitch.pitchDeg));
   const smallReach = evaluate(session, dirFromYawPitch(0, 0, 0.55 + 0.03));
   check("extra reach inside deadzone -> hover", smallReach.speedMps === 0, r3(smallReach.extraReachM));
 }
@@ -753,6 +755,80 @@ function integrateHeldYaw(yawOffsetDeg, seconds, extraReachM = 0) {
   check("plain Object3D.lookAt aims local +Z at the target (not -Z)",
     near(plusZ.x, 0, 1e-6) && near(plusZ.z, -1, 1e-6),
     JSON.stringify({ x: r3(plusZ.x), z: r3(plusZ.z) }));
+}
+
+// --- Round 6: modest downward hand motion must dive on Quest 2 ---
+// Typical grab: hip pivot, fist at stomach/chest (~35 cm above hip).
+// Lowering 8 cm stays well above the waist/hips and inside tracking
+// FOV. The old elevation-angle + 8° + climbRate 5° deadzones ate
+// that motion (Δelev ≈ 7° from a +48° grab).
+{
+  const chestGrab = { x: 0, y: pivot.y + 0.35, z: pivot.z - 0.32 };
+  const session = grabAt(chestGrab);
+  const still = evaluate(session, chestGrab);
+  check("chest grab at rest -> pitch 0", still.pitchDeg === 0, r3(still.pitchDeg));
+
+  const down8 = { x: chestGrab.x, y: chestGrab.y - 0.08, z: chestGrab.z };
+  const dive = evaluate(session, down8);
+  check("8 cm down from chest grab (still above hips) -> dive pitch", dive.pitchDeg < -15, r3(dive.pitchDeg));
+  const vyHover = C.verticalSpeedFromPitch(dive.pitchDeg, 0);
+  const vyMod = C.verticalSpeedFromPitch(dive.pitchDeg, 8);
+  check("8 cm down at hover -> clear vy < 0 (hover floor)", vyHover < -1.5, r3(vyHover));
+  check("8 cm down at moderate speed -> clear vy < 0", vyMod < -2.0, r3(vyMod));
+  const vel = C.broomFlightVelocity({ x: 0, y: 0, z: -1 }, dive.pitchDeg, 8);
+  check("broomFlightVelocity 8 cm down -> vy < 0, forward speed kept", vel.y < -2.0 && near(vel.z, -8, 1e-9) && vel.x === 0, JSON.stringify({ x: r3(vel.x), y: r3(vel.y), z: r3(vel.z) }));
+
+  const up8 = { x: chestGrab.x, y: chestGrab.y + 0.08, z: chestGrab.z };
+  const climb = evaluate(session, up8);
+  check("8 cm up from chest grab -> climb pitch", climb.pitchDeg > 15, r3(climb.pitchDeg));
+  const vyUp = C.verticalSpeedFromPitch(climb.pitchDeg, 8);
+  const vyDown = C.verticalSpeedFromPitch(dive.pitchDeg, 8);
+  check("8 cm climb vs dive are symmetric |vy|", near(vyUp, -vyDown, 1e-6), `up=${r3(vyUp)} down=${r3(vyDown)}`);
+  check("8 cm down stays above the hip pivot", down8.y > pivot.y + 0.20, r3(down8.y - pivot.y));
+}
+
+{
+  // Old elevation path: 8 cm down from this grab is only ~7° of
+  // elevation — inside the previous 8° deadzone, so vy was 0.
+  const chestGrab = { x: 0, y: pivot.y + 0.35, z: pivot.z - 0.32 };
+  const down8 = { x: chestGrab.x, y: chestGrab.y - 0.08, z: chestGrab.z };
+  const elevGrab = C.elevationDeg({ x: chestGrab.x - pivot.x, y: chestGrab.y - pivot.y, z: chestGrab.z - pivot.z });
+  const elevDown = C.elevationDeg({ x: down8.x - pivot.x, y: down8.y - pivot.y, z: down8.z - pivot.z });
+  const elevDelta = C.wrapDeg(elevDown - elevGrab);
+  check("regression: 8 cm down from chest grab is < 8° of elevation (old deadzone)", Math.abs(elevDelta) < 8, r3(elevDelta));
+}
+
+{
+  // Push forward to fly fast, then tip the hand down: dive, not
+  // a pitch cancellation from extra reach changing asin(y/len).
+  const grabGrip = { x: 0, y: pivot.y + 0.35, z: pivot.z - 0.32 };
+  const session = grabAt(grabGrip);
+  const pushed = { x: grabGrip.x, y: grabGrip.y, z: grabGrip.z - 0.45 };
+  const fast = evaluate(session, pushed);
+  check("push forward, same height -> speed up, level pitch", fast.speedMps === 14 && fast.pitchDeg === 0, `spd=${r3(fast.speedMps)} pitch=${r3(fast.pitchDeg)}`);
+  const pushedDown = { x: grabGrip.x, y: grabGrip.y - 0.08, z: grabGrip.z - 0.45 };
+  const fastDive = evaluate(session, pushedDown);
+  check("push forward + 8 cm down -> top speed AND dive", fastDive.speedMps === 14 && fastDive.pitchDeg < -15, `spd=${r3(fastDive.speedMps)} pitch=${r3(fastDive.pitchDeg)}`);
+  const vy = C.verticalSpeedFromPitch(fastDive.pitchDeg, fastDive.speedMps);
+  check("push forward + 8 cm down -> vy < 0 at full speed", vy < -4.0, r3(vy));
+  const pushedUp = { x: grabGrip.x, y: grabGrip.y + 0.08, z: grabGrip.z - 0.45 };
+  const fastClimb = evaluate(session, pushedUp);
+  check("push forward + 8 cm up -> top speed AND climb", fastClimb.speedMps === 14 && fastClimb.pitchDeg > 15, `spd=${r3(fastClimb.speedMps)} pitch=${r3(fastClimb.pitchDeg)}`);
+  const vyC = C.verticalSpeedFromPitch(fastClimb.pitchDeg, fastClimb.speedMps);
+  check("forward+climb vs forward+dive |vy| match", near(vyC, -vy, 1e-6), `climb=${r3(vyC)} dive=${r3(vy)}`);
+}
+
+{
+  check("pitchFromDeltaY 0 / inside deadzone is 0", C.pitchFromDeltaY(0) === 0 && C.pitchFromDeltaY(0.03) === 0 && C.pitchFromDeltaY(-0.03) === 0);
+  check("pitchFromDeltaY saturates at ±10 cm", C.pitchFromDeltaY(0.10) === 35 && C.pitchFromDeltaY(-0.10) === -35);
+  const mid = C.pitchFromDeltaY(0.065);
+  const t = (0.065 - 0.03) / (0.10 - 0.03);
+  check("pitchFromDeltaY is linear after the metre deadzone", near(mid, 35 * t, 1e-9), r3(mid));
+  check("verticalSpeedFromPitch(0) is 0 even with hover floor", C.verticalSpeedFromPitch(0, 0) === 0 && C.verticalSpeedFromPitch(0, 14) === 0);
+  const hoverDive = C.verticalSpeedFromPitch(-35, 0);
+  const fullDive = C.verticalSpeedFromPitch(-35, 14);
+  check("full dive at hover uses the 5 m/s floor", near(hoverDive, -5 * Math.tan(35 * Math.PI / 180), 1e-9), r3(hoverDive));
+  check("full dive at 14 m/s scales with speed (stronger than hover)", fullDive < hoverDive && near(fullDive, -14 * Math.tan(35 * Math.PI / 180), 1e-9), r3(fullDive));
 }
 
 console.log("passed " + pass + ", failed " + fail);
