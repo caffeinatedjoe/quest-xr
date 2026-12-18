@@ -3,12 +3,15 @@
 // support posts and large hanging house-colour banners, four TALL corner
 // towers with long drapes, conical roofs and spectator platforms, golden
 // hoops on very tall poles, a golden-hour sky dome (warm horizon, sun
-// disc, drifting procedural clouds) and hazy distant Highland hills.
+// disc, drifting procedural clouds) and a layered Highland vista
+// (sculpted mountain ring, foothills, instanced pine belts).
 // Everything repeated is InstancedMesh. Quest 2: no post process, no
 // shadow maps, no extra per-frame passes.
 
 import * as THREE from '@iwsdk/core';
 import type { Scene, Group, Mesh, InstancedMesh } from '@iwsdk/core';
+import { buildVista, VISTA_APRON_RADIUS } from './vista.js';
+import type { VistaVisual } from './vista.js';
 
 export const PITCH_LENGTH = 120; // long axis (x), metres
 export const PITCH_WIDTH = 45; // short axis (z), metres
@@ -761,59 +764,12 @@ function buildTowers(scene: Scene): { boxes: InstancedMesh; drapes: InstancedMes
   return { boxes, drapes };
 }
 
-// Distant Highland hills and mountains: two hazy rings of smooth cones,
-// colours close to the fog/mist so they read as atmospheric ranges, not
-// pyramids. One InstancedMesh.
-function buildHills(scene: Scene): InstancedMesh {
-  const geo = new THREE.ConeGeometry(1, 1, 24, 3);
-  // Jitter ring vertices (deterministic) so silhouettes read as ridged
-  // ranges, not smooth pyramids.
-  const posAttr = geo.attributes.position as THREE.BufferAttribute;
-  for (let vi = 0; vi < posAttr.count; vi++) {
-    const vx = posAttr.getX(vi);
-    const vy = posAttr.getY(vi);
-    const vz = posAttr.getZ(vi);
-    const hsh = Math.sin(vi * 127.1) * 43758.5453;
-    const jr = (hsh - Math.floor(hsh) - 0.5) * 0.35 * (0.5 - Math.abs(vy));
-    const rl = Math.hypot(vx, vz);
-    if (rl > 0.01) {
-      const k = 1 + jr;
-      posAttr.setX(vi, vx * k);
-      posAttr.setZ(vi, vz * k);
-    }
-  }
-  geo.computeVertexNormals();
-  const mat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1, flatShading: true });
-  const hills = new THREE.InstancedMesh(geo, mat, 26);
-  const m = new THREE.Matrix4();
-  const q = new THREE.Quaternion();
-  const col = new THREE.Color();
-  for (let i = 0; i < 26; i++) {
-    const a = (i / 26) * Math.PI * 2 + (i % 3) * 0.06;
-    const far = i % 2 === 0;
-    const r = far ? 330 + (i % 3) * 12 : 250 + (i % 4) * 14;
-    const w = far ? 105 + (i % 5) * 22 : 65 + (i % 5) * 16;
-    const h = far ? 44 + (i % 4) * 11 : 24 + (i % 4) * 8;
-    q.setFromAxisAngle(new THREE.Vector3(0, 1, 0), i * 1.37);
-    m.compose(
-      new THREE.Vector3(Math.cos(a) * r, h / 2 - 3, Math.sin(a) * r), q,
-      new THREE.Vector3(w, h, w * 0.75),
-    );
-    hills.setMatrixAt(i, m);
-    hills.setColorAt(i, col.setHSL(0.37, 0.22, far ? 0.24 + (i % 3) * 0.02 : 0.18 + (i % 4) * 0.02));
-  }
-  hills.instanceMatrix.needsUpdate = true;
-  if (hills.instanceColor) hills.instanceColor.needsUpdate = true;
-  scene.add(hills);
-  return hills;
-}
-
 export type PitchVisual = {
   field: Mesh;
   hoops: Group;
   stands: { blocks: InstancedMesh; banners: InstancedMesh };
   towers: { boxes: InstancedMesh; drapes: InstancedMesh };
-  hills: InstancedMesh;
+  vista: VistaVisual;
   update: (time: number) => void;
 };
 
@@ -832,7 +788,7 @@ export function buildPitch(scene: Scene, renderer: THREE.WebGLRenderer): PitchVi
   scene.add(makeSkyDome());
   bakeGoldenHourEnvironment(scene, renderer);
 
-  const apronGeo = new THREE.CircleGeometry(430, 40);
+  const apronGeo = new THREE.CircleGeometry(VISTA_APRON_RADIUS, 48);
   bakeVertexAO(apronGeo, 'apron');
   const apron = new THREE.Mesh(
     apronGeo,
@@ -853,9 +809,9 @@ export function buildPitch(scene: Scene, renderer: THREE.WebGLRenderer): PitchVi
   const hoops = buildHoops(scene);
   const stands = buildStands(scene);
   const towers = buildTowers(scene);
-  const hills = buildHills(scene);
+  const vista = buildVista(scene, SUN_DIR);
   return {
-    field, hoops, stands, towers, hills,
+    field, hoops, stands, towers, vista,
     update(time: number) {
       for (let i = 0; i < timeUniforms.length; i++) timeUniforms[i]!.value = time;
     },
