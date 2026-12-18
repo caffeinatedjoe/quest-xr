@@ -5,6 +5,8 @@
 import * as THREE from '@iwsdk/core';
 import type { Scene, Group, Mesh } from '@iwsdk/core';
 import { CASTLE_ANCHOR } from './vista.js';
+import { terrainHeight } from './terrain.js';
+import { pbrMaps } from './textures.js';
 
 const STONE = 0x8a8174;
 const ROCK = 0x5c5348;
@@ -177,7 +179,9 @@ function craggyCliff(ax: number, az: number): THREE.BufferGeometry {
     pos.setXYZ(i, px, py, pz);
   }
   geo.computeVertexNormals();
-  return xform(geo, ax + 4, 16, az + 6, 0, 0.12, 0, 52, 34, 64);
+  // Base buried well below terrainHeight() so the crag grows out of
+  // the sculpted hill — never a floating box.
+  return xform(geo, ax + 4, 2, az + 6, 0, 0.12, 0, 52, 66, 64);
 }
 
 function battlements(
@@ -254,7 +258,9 @@ export function buildCastle(scene: Scene, sunDir: THREE.Vector3): CastleVisual {
     const z = vz0 + (vz1 - vz0) * t;
     const yTop = 8 + t * (top - 10);
     const pierH = yTop - 1;
-    stone.push(bakeLit(box(3.2, pierH, 4.2, x, pierH / 2, z, 0, 0.32, 0), STONE, sunDir, { yRef: 0, yRange: top, rim: 0.24 }));
+    // Piers extend below local terrainHeight() — grounded, never floating.
+    const pierBase = Math.min(-2, terrainHeight(x, z) - 3);
+    stone.push(bakeLit(box(3.2, pierH - pierBase, 4.2, x, (pierH + pierBase) / 2, z, 0, 0.32, 0), STONE, sunDir, { yRef: 0, yRange: top, rim: 0.24 }));
     const archR = 4.4;
     stone.push(bakeLit(
       xform(new THREE.TorusGeometry(archR, 0.85, 6, 10, Math.PI), x + 4.2, 2.2 + t * 8, z - 3.4, Math.PI / 2, 0.32, 0, 1, 1, 1),
@@ -393,24 +399,27 @@ export function buildCastle(scene: Scene, sunDir: THREE.Vector3): CastleVisual {
 
   const group = new THREE.Group();
   group.name = 'HogwartsCastle';
+  const stonePbr = pbrMaps('stone', 3);
   const stoneMesh = new THREE.Mesh(
     stoneGeo,
     new THREE.MeshStandardMaterial({
-      map: makeStoneTexture(),
-      roughness: 0.94,
-      metalness: 0.04,
+      ...stonePbr,
+      roughness: 1,
+      metalness: 0.02,
       vertexColors: true,
-      envMapIntensity: 0.22,
+      envMapIntensity: 0.25,
     }),
   );
+  const slatePbr = pbrMaps('slate', 3);
   const roofMesh = new THREE.Mesh(
     roofGeo,
     new THREE.MeshStandardMaterial({
-      color: 0xffffff,
-      roughness: 0.88,
-      metalness: 0.08,
+      ...slatePbr,
+      color: 0xb8c0cc,
+      roughness: 1,
+      metalness: 0.04,
       vertexColors: true,
-      envMapIntensity: 0.3,
+      envMapIntensity: 0.35,
     }),
   );
   const windowMesh = new THREE.Mesh(

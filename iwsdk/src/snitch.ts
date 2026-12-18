@@ -6,6 +6,7 @@
 import * as THREE from '@iwsdk/core';
 import type { Group, Line, Points } from '@iwsdk/core';
 import type { Vec3Like } from './flight.js';
+import { pbrMaps } from './textures.js';
 
 export const SNITCH_RADIUS = 0.052; // ~10 cm across, enlarged slightly so it reads at chase distance
 // Glow sprite sizing: base size up close, then growing with distance to
@@ -57,9 +58,10 @@ export function buildSnitch(): { group: Group; trail: Line; burst: Points; updat
   const body = new THREE.Mesh(
     bodyGeo,
     new THREE.MeshStandardMaterial({
+      ...pbrMaps('metal', 1, true),
       color: 0xe0aa3e,
       metalness: 1.0,
-      roughness: 0.18,
+      roughness: 0.34,
       envMapIntensity: 1.5,
       emissive: 0x8a6508,
       emissiveIntensity: 0.32,

@@ -13,7 +13,8 @@
 
 import * as THREE from '@iwsdk/core';
 import type { Scene, Group, Mesh, InstancedMesh } from '@iwsdk/core';
-import { buildVista, VISTA_APRON_RADIUS } from './vista.js';
+import { buildVista } from './vista.js';
+import { pbrMaps, assetUrl } from './textures.js';
 import type { VistaVisual } from './vista.js';
 import { buildCastle } from './castle.js';
 import type { CastleVisual } from './castle.js';
@@ -109,6 +110,27 @@ function makeEnvEquirectCanvas(): HTMLCanvasElement {
   return cv;
 }
 
+// Real CC0 HDRI (Poly Haven kloppenheim_06): background + PMREM env.
+// Rotated so the photo's sun sits toward SUN_DIR. Falls back silently
+// to the canvas bake above if the file cannot load.
+async function applyHdriSky(scene: Scene, renderer: THREE.WebGLRenderer): Promise<void> {
+  try {
+    const tex = await new THREE.TextureLoader().loadAsync(assetUrl('assets/sky-golden-hour_2048x1024.webp'));
+    tex.mapping = THREE.EquirectangularReflectionMapping;
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.anisotropy = 4;
+    const rot = new THREE.Euler(0, -1.69, 0);
+    scene.background = tex;
+    scene.backgroundRotation = rot;
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    const rt = pmrem.fromEquirectangular(tex);
+    scene.environment = rt.texture;
+    scene.environmentRotation = rot;
+    scene.environmentIntensity = 0.85;
+    pmrem.dispose();
+  } catch { /* keep canvas-baked gradient env */ }
+}
+
 function bakeGoldenHourEnvironment(scene: Scene, renderer: THREE.WebGLRenderer): void {
   const tex = toTexture(makeEnvEquirectCanvas());
   tex.mapping = THREE.EquirectangularReflectionMapping;
@@ -150,6 +172,25 @@ function makeGrassTexture() {
   wear(96, cv.height / 2, 170, 120, 0.32);
   wear(cv.width - 96, cv.height / 2, 170, 120, 0.32);
   wear(cv.width / 2, cv.height / 2, 86, 52, 0.16);
+  // Baked grounding: stadium-rim AO ring + soft long shadows from the
+  // sunward (west/north-west) stands and corner towers (no shadow maps).
+  const rimGrad = ctx.createRadialGradient(cv.width/2, cv.height/2, cv.height*0.30, cv.width/2, cv.height/2, cv.width*0.52);
+  rimGrad.addColorStop(0, 'rgba(20,26,10,0)');
+  rimGrad.addColorStop(0.78, 'rgba(20,26,10,0.10)');
+  rimGrad.addColorStop(1, 'rgba(16,22,8,0.42)');
+  ctx.fillStyle = rimGrad;
+  ctx.fillRect(0, 0, cv.width, cv.height);
+  const shadowBlob = (cx:number, cy:number, rx:number, ry:number, rot:number, a:number) => {
+    ctx.save(); ctx.translate(cx, cy); ctx.rotate(rot);
+    const g = ctx.createRadialGradient(0,0,0,0,0,rx);
+    g.addColorStop(0, `rgba(24,30,12,${a})`); g.addColorStop(1, 'rgba(24,30,12,0)');
+    ctx.fillStyle = g; ctx.beginPath(); ctx.ellipse(0,0,rx,ry,0,0,Math.PI*2); ctx.fill(); ctx.restore();
+  };
+  shadowBlob(cv.width*0.06, cv.height*0.32, 260, 90, 0.5, 0.30);
+  shadowBlob(cv.width*0.06, cv.height*0.68, 260, 90, -0.5, 0.30);
+  shadowBlob(cv.width*0.94, cv.height*0.32, 260, 90, -0.5, 0.26);
+  shadowBlob(cv.width*0.94, cv.height*0.68, 260, 90, 0.5, 0.26);
+  shadowBlob(cv.width*0.5, cv.height*0.03, 700, 70, 0, 0.22);
   ctx.strokeStyle = 'rgba(255,255,248,0.94)';
   ctx.lineWidth = 8;
   ctx.beginPath();
@@ -460,14 +501,15 @@ function makeSkyDome() {
 function buildHoops(scene: Scene): Group {
   const group = new THREE.Group();
   const goldMat = new THREE.MeshStandardMaterial({
-    color: 0xf0c75e, metalness: 1.0, roughness: 0.22,
-    envMapIntensity: 1.4, emissive: 0x6b4d08, emissiveIntensity: 0.28,
+    ...pbrMaps('metal', 1, true),
+    color: 0xf0c75e, metalness: 1.0, roughness: 0.34,
+    envMapIntensity: 1.4, emissive: 0x6b4d08, emissiveIntensity: 0.22,
   });
   const bronzeMat = new THREE.MeshStandardMaterial({
     color: 0xc09a4a, metalness: 0.88, roughness: 0.36,
     envMapIntensity: 1.1, emissive: 0x3a2800, emissiveIntensity: 0.18,
   });
-  const ringGeo = new THREE.TorusGeometry(HOOP_DIAMETER / 2, 0.24, 12, 40);
+  const ringGeo = new THREE.TorusGeometry(HOOP_DIAMETER / 2, 0.24, 10, 32);
   const poleGeo = new THREE.CylinderGeometry(0.15, 0.26, 1, 12);
   const collarGeo = new THREE.TorusGeometry(0.3, 0.09, 8, 16);
   const baseGeo = new THREE.CylinderGeometry(0.34, 0.62, 0.9, 12);
@@ -529,14 +571,14 @@ function buildHoops(scene: Scene): Group {
 function buildStands(scene: Scene): { blocks: InstancedMesh; banners: InstancedMesh } {
   const segments = STAND_SEGMENTS;
   const tiers = STAND_TIERS;
-  const blockGeo = new THREE.BoxGeometry(7.7, 1.5, 2.3);
+  const blockGeo = new THREE.BoxGeometry(10.4, 1.5, 2.3);
   bakeVertexAO(blockGeo, 'box');
   const blockMat = new THREE.MeshStandardMaterial({
-    map: makeWoodPlankTexture(), roughness: 0.92, vertexColors: true,
+    ...pbrMaps('wood', 2), roughness: 1, vertexColors: true, envMapIntensity: 0.22,
   });
   const blocks = new THREE.InstancedMesh(blockGeo, blockMat, segments * tiers);
   // benches/posts/rails + rear timber/braces/eaves/bands + 8 entry arches.
-  const trimCount = segments * tiers * 4 + segments * 16 + 64;
+  const trimCount = segments * tiers * 4 + segments * 16 + 220;
   const trimGeo = new THREE.BoxGeometry(1, 1, 1);
   bakeVertexAO(trimGeo, 'box');
   const trim = new THREE.InstancedMesh(
@@ -551,6 +593,19 @@ function buildStands(scene: Scene): { blocks: InstancedMesh; banners: InstancedM
     makeFlagGeometry(2.7, 4.3, 8, 10, 'notch'),
     makeClothMaterial(makeFabricTexture(256, 384), 0.14),
     bannerCount,
+  );
+  // Continuous heavy stone foundation plinth under the whole bowl.
+  const plinth = new THREE.InstancedMesh(
+    new THREE.BoxGeometry(10.6, 1.7, 3.4),
+    new THREE.MeshStandardMaterial({ ...pbrMaps('stone', 3), roughness: 1, envMapIntensity: 0.18 }),
+    segments,
+  );
+  // Warm hanging lanterns along the eaves walkway (basic material,
+  // instanced — no extra lights, no shadow cost).
+  const lanterns = new THREE.InstancedMesh(
+    new THREE.BoxGeometry(0.24, 0.34, 0.24),
+    new THREE.MeshBasicMaterial({ color: 0xffc978, fog: true }),
+    segments * 2,
   );
   const bands = new THREE.InstancedMesh(
     new THREE.PlaneGeometry(2.7, 0.75),
@@ -607,6 +662,13 @@ function buildStands(scene: Scene): { blocks: InstancedMesh; banners: InstancedM
       s.set(1, 1, 1);
       m.compose(p, q, s);
       blocks.setMatrixAt(bi++, m);
+      if (t === 0) {
+        q.setFromEuler(new THREE.Euler(0, yaw, 0));
+        p.set(ca * (PITCH_LENGTH / 2) * 1.13, 0.32, sa * ((PITCH_WIDTH / 2) * 1.13 + 0.4));
+        s.set(1, 1, 1);
+        m.compose(p, q, s);
+        plinth.setMatrixAt(i, m);
+      }
       const hl = Math.hypot(cx, cz) || 1;
       const ix = -cx / hl;
       const iz = -cz / hl;
@@ -672,65 +734,55 @@ function buildStands(scene: Scene): { blocks: InstancedMesh; banners: InstancedM
       putTrim(axp + tx * 2.05 + ixA * 0.15, 2.55, azp + tz * 2.05 + izA * 0.15, yaw, 0.74, 5.1, 0.74, stone);
       putTrim(axp - tx * 2.05 + ixA * 0.15, 2.55, azp - tz * 2.05 + izA * 0.15, yaw, 0.74, 5.1, 0.74, stone);
       putTrim(axp + ixA * 0.1, 5.25, azp + izA * 0.1, yaw, 4.7, 0.62, 0.95, 0x5c4a36);
-      putTrim(axp + tx * 1.05, 6.4, azp + tz * 1.05, yaw, 2.55, 0.48, 0.48, stone, 0, 0.56);
-      putTrim(axp - tx * 1.05, 6.4, azp - tz * 1.05, yaw, 2.55, 0.48, 0.48, stone, 0, -0.56);
-      putTrim(axp + ixA * 0.05, 7.05, azp + izA * 0.05, yaw, 1.35, 1.55, 0.22, pairBand[0]);
+      // Segmented round arch (5 voussoirs) instead of stick X-braces.
+      for (let k = 0; k < 5; k++) {
+        const ang = (k / 4) * Math.PI;
+        const along = Math.cos(ang) * 2.05;
+        const upArch = 5.1 + Math.sin(ang) * 1.75;
+        putTrim(axp + tx * along + ixA * 0.1, upArch, azp + tz * along + izA * 0.1, yaw, 1.55, 0.55, 0.95, stone, 0, ang - Math.PI / 2);
+      }
+      putTrim(axp + ixA * 0.05, 7.35, azp + izA * 0.05, yaw, 0.5, 0.9, 0.5, 0xd8b46a, 0, 0.78);
     }
-    // Two large banners draped over the tier steps: top edge at the
-    // top rail, bottom edge at the first tier's front face, tilted to
-    // follow the stair slope so no tier occludes them.
-    const f0 = 1.16;
-    const bx0 = ca * (PITCH_LENGTH / 2) * f0;
-    const bz0 = sa * ((PITCH_WIDTH / 2) * f0);
-    const hl0 = Math.hypot(bx0, bz0) || 1;
-    const ix0 = -bx0 / hl0;
-    const iz0 = -bz0 / hl0;
-    const topX = cxTop + ixTop * 1.35;
-    const topZ = czTop + izTop * 1.35;
-    const topY2 = railY + 0.55;
-    const botX = bx0 + ix0 * 1.45;
-    const botZ = bz0 + iz0 * 1.45;
-    const botY = 0.85;
-    const dyv = topY2 - botY;
-    const dxv = topX - botX;
-    const dzv = topZ - botZ;
-    const slopeLen = Math.hypot(dxv, dyv, dzv);
-    const tilt = Math.atan2(Math.hypot(dxv, dzv), dyv);
-    const qTilt = new THREE.Quaternion();
+    // Vertical house banners hanging from the eaves rail in FRONT of
+    // the top tier (pitch-side), with >=0.55 m clearance from every
+    // tier face — they never slice through bleachers or crowd.
+    const bannerTopY = railY + 1.02;
+    const bannerH = 3.4;
     for (let b = 0; b < 2; b++) {
-      const off = b === 0 ? -1.9 : 1.9;
-      const mx = (topX + botX) / 2 + tx * off;
-      const mz = (topZ + botZ) / 2 + tz * off;
-      const my = (topY2 + botY) / 2;
+      const off = b === 0 ? -2.1 : 2.1;
+      const mx = cxTop + ixTop * 1.95 + tx * off;
+      const mz = czTop + izTop * 1.95 + tz * off;
+      const my = bannerTopY - bannerH / 2;
       const byaw = Math.atan2(-mx, -mz);
       const mainIdx = (i + (b === 0 ? 0 : 2)) % 4;
       const pair = HOUSE_PAIRS[mainIdx]!;
       q.setFromEuler(new THREE.Euler(0, byaw, 0));
-      qTilt.setFromAxisAngle(new THREE.Vector3(1, 0, 0), -tilt);
-      q.multiply(qTilt);
       p.set(mx, my, mz);
-      s.set(1.15, slopeLen / 4.3, 1);
+      s.set(1.0, bannerH / 4.3, 1);
       m.compose(p, q, s);
       banners.setMatrixAt(ni, m);
       banners.setColorAt(ni, col.setHex(pair[0]));
-      // Secondary-colour band near the top of the drape.
-      const bandOffY = (slopeLen / 2 - 0.55);
-      p.set(mx - Math.sin(byaw) * 0, my, mz);
-      p.y = my + Math.cos(tilt) * bandOffY;
-      p.x = mx - ixTop * Math.sin(tilt) * bandOffY;
-      p.z = mz - izTop * Math.sin(tilt) * bandOffY;
-      s.set(1.15, 1, 1);
+      // Secondary-colour band near the top of the banner.
+      p.set(mx, bannerTopY - 0.55, mz);
+      s.set(1.0, 1, 1);
       m.compose(p, q, s);
       bands.setMatrixAt(ni, m);
       bands.setColorAt(ni, col.setHex(pair[1]));
       ni++;
+    }
+    for (const sideSign of [-1, 1] as const) {
+      p.set(cxTop + ixTop * 1.55 + tx * 3.4 * sideSign, railY + 0.72, czTop + izTop * 1.55 + tz * 3.4 * sideSign);
+      q.setFromEuler(new THREE.Euler(0, yaw, 0));
+      s.set(1, 1, 1);
+      m.compose(p, q, s);
+      lanterns.setMatrixAt(i * 2 + (sideSign > 0 ? 1 : 0), m);
     }
   }
   blocks.count = bi;
   trim.count = ti;
   banners.count = ni;
   bands.count = ni;
-  for (const im of [blocks, trim, banners, bands]) {
+  for (const im of [blocks, trim, banners, bands, plinth, lanterns]) {
     im.instanceMatrix.needsUpdate = true;
     if (im.instanceColor) im.instanceColor.needsUpdate = true;
     scene.add(im);
@@ -744,7 +796,7 @@ function buildStands(scene: Scene): { blocks: InstancedMesh; banners: InstancedM
 // pennants (same cloth wave as house drapes), and long pointed drapes.
 function buildTowers(scene: Scene): { boxes: InstancedMesh; drapes: InstancedMesh } {
   const geo = new THREE.BoxGeometry(4.6, 1, 4.6);
-  const mat = new THREE.MeshStandardMaterial({ map: makeStoneTexture(), roughness: 0.95 });
+  const mat = new THREE.MeshStandardMaterial({ ...pbrMaps('stone', 3), roughness: 1, envMapIntensity: 0.22 });
   const corners: [number, number][] = [
     [66, 28], [-66, 28], [66, -28], [-66, -28],
   ];
@@ -753,11 +805,12 @@ function buildTowers(scene: Scene): { boxes: InstancedMesh; drapes: InstancedMes
   const perTower = levels + 1 + 4 + 4 + 4 + 4 + 4;
   const boxes = new THREE.InstancedMesh(geo, mat, corners.length * perTower);
   const roofGeo = new THREE.ConeGeometry(3.9, 2.6, 16);
-  const roofMat = new THREE.MeshStandardMaterial({ color: 0x39414c, roughness: 0.8 });
+  const roofMat = new THREE.MeshStandardMaterial({ ...pbrMaps('slate', 3), color: 0x9aa4b2, roughness: 1, envMapIntensity: 0.3 });
   const roofs = new THREE.InstancedMesh(roofGeo, roofMat, corners.length * 3);
   const finialMat = new THREE.MeshStandardMaterial({
-    color: 0xe6b84f, metalness: 1.0, roughness: 0.24,
-    envMapIntensity: 1.35, emissive: 0x2a1d00, emissiveIntensity: 0.22,
+    ...pbrMaps('metal', 1, true),
+    color: 0xe6b84f, metalness: 1.0, roughness: 0.36,
+    envMapIntensity: 1.35, emissive: 0x2a1d00, emissiveIntensity: 0.18,
   });
   const finials = new THREE.InstancedMesh(new THREE.ConeGeometry(0.28, 4.8, 10), finialMat, corners.length);
   const towerFabric = makeFabricTexture(256, 512);
@@ -783,7 +836,8 @@ function buildTowers(scene: Scene): { boxes: InstancedMesh; drapes: InstancedMes
   let ri = 0;
   corners.forEach(([cx, cz], ci) => {
     for (let lvl = 0; lvl < levels; lvl++) {
-      const w = 1 - lvl * 0.035;
+      // Flared tapered stone base over the first levels.
+      const w = lvl < 3 ? 1.24 - lvl * 0.09 : 1.06 - (lvl - 2) * 0.045;
       m.makeScale(w, levelH, w);
       m.setPosition(cx, levelH / 2 + lvl * levelH, cz);
       boxes.setMatrixAt(idx++, m);
@@ -851,13 +905,13 @@ function buildTowers(scene: Scene): { boxes: InstancedMesh; drapes: InstancedMes
     const drapeY = 16.5;
     e.set(0, Math.atan2(sx, 0), 0);
     q.setFromEuler(e);
-    m.compose(new THREE.Vector3(cx + sx * 2.25, drapeY, cz), q, ident);
+    m.compose(new THREE.Vector3(cx + sx * 2.62, drapeY, cz), q, ident);
     drapes.setMatrixAt(di, m);
     drapes.setColorAt(di, col.setHex(HOUSE_PAIRS[ci % 4]![0]));
     di++;
     e.set(0, Math.atan2(0, sz), 0);
     q.setFromEuler(e);
-    m.compose(new THREE.Vector3(cx, drapeY, cz + sz * 2.25), q, ident);
+    m.compose(new THREE.Vector3(cx, drapeY, cz + sz * 2.62), q, ident);
     drapes.setMatrixAt(di, m);
     drapes.setColorAt(di, col.setHex(HOUSE_PAIRS[ci % 4]![0]));
     di++;
@@ -928,31 +982,29 @@ export function hoopPass(
 export function buildPitch(scene: Scene, renderer: THREE.WebGLRenderer): PitchVisual {
   // Warm horizon-matched fog: distant hills and the bowl recede into
   // the same amber haze as the sky (linear color; ACES compresses it).
-  scene.fog = new THREE.Fog(0xc4a070, 70, 460);
+  scene.fog = new THREE.Fog(0xc8ad84, 85, 540);
+  scene.background = new THREE.Color(0x35425c);
 
-  const hemi = new THREE.HemisphereLight(0x7a90c4, 0x8a5a28, 0.95);
+  const hemi = new THREE.HemisphereLight(0x93a7cc, 0x8a6a38, 0.72);
   scene.add(hemi);
   const sun = new THREE.DirectionalLight(0xffc878, 1.28);
   sun.position.copy(SUN_DIR).multiplyScalar(120);
   sun.castShadow = false;
   scene.add(sun);
 
-  scene.add(makeSkyDome());
   bakeGoldenHourEnvironment(scene, renderer);
+  void applyHdriSky(scene, renderer);
 
-  const apronGeo = new THREE.CircleGeometry(VISTA_APRON_RADIUS, 48);
-  bakeVertexAO(apronGeo, 'apron');
-  const apron = new THREE.Mesh(
-    apronGeo,
-    new THREE.MeshStandardMaterial({ color: 0x2c6e2a, roughness: 1, vertexColors: true })
-  );
-  apron.rotation.x = -Math.PI / 2;
-  apron.position.y = -0.05;
-  scene.add(apron);
-
+  const grassDetail = pbrMaps('grass', 18);
   const field = new THREE.Mesh(
     new THREE.CircleGeometry(1, 48),
-    new THREE.MeshStandardMaterial({ map: makeGrassTexture(), roughness: 1 })
+    new THREE.MeshStandardMaterial({
+      map: makeGrassTexture(),
+      normalMap: grassDetail.normalMap,
+      roughnessMap: grassDetail.roughnessMap,
+      roughness: 1,
+      envMapIntensity: 0.15,
+    })
   );
   field.scale.set(PITCH_LENGTH / 2 + 3, PITCH_WIDTH / 2 + 2, 1);
   field.rotation.x = -Math.PI / 2;

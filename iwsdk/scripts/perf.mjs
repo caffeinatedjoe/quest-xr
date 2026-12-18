@@ -17,16 +17,14 @@
 
 import { execFile } from 'node:child_process';
 import { spawn } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
+import { writeFileSync, readdirSync, existsSync } from 'node:fs';
 
 const BUDGETS = { drawCalls: 100, triangles: 250000, textureMemMb: 64 };
 // Procedural canvas textures in the app (w x h). Texture memory is
 // estimated at RGBA8 + full mip chain (x4/3); render-stats reports
 // only the texture count, not sizes.
 const CANVAS_TEXTURES = [
-  [2048, 768], // pitch grass (polish2: larger, richer)
-  [512, 256], // stand wood planks
-  [512, 512], // tower stone
+  [2048, 768], // pitch grass (stripes/markings/baked AO+shadows)
   [256, 384], // banner fabric
   [256, 512], // tower drape fabric
   [1024, 640], // start panel
@@ -35,12 +33,24 @@ const CANVAS_TEXTURES = [
   [128, 128], // snitch glow
   [256, 256], // comfort vignette
   [512, 128], // broom wood grain (hero ash/mahogany)
-  [2048, 512], // highland mountain/loch backdrop (seamless 360°)
-  [512, 512], // castle ashlar stone
-  // Phase 3 crowd / dragon / wind streaks / motes are vertex-colored
-  // or shader-only — no extra CanvasTextures.
+  // Removed in visual overhaul: stand wood / tower stone / castle stone /
+  // highland backdrop canvas textures — replaced by CC0 image PBR below.
 ];
-const textureMemMb = CANVAS_TEXTURES.reduce((a, [w, h]) => a + w * h * 4 * (4 / 3), 0) / 1048576;
+// Image textures in public/assets/ (CC0 Poly Haven, 512px WebP + HDRI sky).
+// Disk files are scanned so the estimate cannot drift from what ships;
+// grass normal/roughness are uploaded twice (terrain repeat-110 and
+// pitch repeat-18 variants), counted as one extra clone each.
+const IMAGE_TEXTURES = [];
+{
+  const dir = 'public/assets';
+  const files = existsSync(dir) ? readdirSync(dir).filter((f) => /\.(webp|jpe?g|png)$/i.test(f)) : [];
+  for (const f of files) {
+    const sky = f.includes('2048x1024');
+    IMAGE_TEXTURES.push(sky ? [2048, 1024] : [512, 512]);
+  }
+  IMAGE_TEXTURES.push([512, 512], [512, 512]); // grass repeat clones
+}
+const textureMemMb = [...CANVAS_TEXTURES, ...IMAGE_TEXTURES].reduce((a, [w, h]) => a + w * h * 4 * (4 / 3), 0) / 1048576;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 

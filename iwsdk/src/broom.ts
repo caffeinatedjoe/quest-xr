@@ -10,6 +10,7 @@
 
 import * as THREE from '@iwsdk/core';
 import type { Group } from '@iwsdk/core';
+import { pbrMaps } from './textures.js';
 
 export const BROOM_LENGTH = 1.5;
 // Local offsets along the stick: front tip, rear grip end.
@@ -279,18 +280,22 @@ export function buildBroom(): Group {
     ), BRASS));
   }
 
+  const woodPbr = pbrMaps('wood', 2);
   const woodMat = new THREE.MeshStandardMaterial({
     map: makeWoodTexture(),
+    normalMap: pbrMaps('leather', 2).normalMap,
+    roughnessMap: woodPbr.roughnessMap,
     vertexColors: true,
-    roughness: 0.82,
-    metalness: 0.05,
-    envMapIntensity: 0.35,
+    roughness: 1,
+    metalness: 0.03,
+    envMapIntensity: 0.4,
   });
   const brassMat = new THREE.MeshStandardMaterial({
+    ...pbrMaps('metal', 1, true),
     color: 0xffffff,
     vertexColors: true,
     metalness: 1.0,
-    roughness: 0.22,
+    roughness: 0.38,
     envMapIntensity: 1.5,
   });
   group.add(new THREE.Mesh(mergeParts(wood), woodMat));
