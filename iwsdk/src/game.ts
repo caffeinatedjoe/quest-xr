@@ -67,6 +67,7 @@ import {
   yawRigAroundHead,
   inGameYawDeltaRad,
   broomTipLookAt,
+  broomFlightVelocity,
   createOneEuro3,
   resetOneEuro3,
   stepGripLocalHold,
@@ -1040,7 +1041,17 @@ export class QuidditchSystem extends createSystem({}) {
         this.rig.position.x = this.tmpPivot.x;
         this.rig.position.z = this.tmpPivot.z;
       }
-      flightVelocity(this.plainFwd, pitchInput, this.speedSmooth, this.plainVel);
+      // XR pitch is grab-relative ΔY (already mapped, no second
+      // deadzone, hover-dive floor). Desktop mouse/keys still use
+      // flight.ts climbRate so WASD/arrow pitch is unchanged.
+      if (presenting) {
+        broomFlightVelocity(
+          this.plainFwd, pitchInput, this.speedSmooth,
+          BROOM_CONTROL_CONFIG, this.plainVel,
+        );
+      } else {
+        flightVelocity(this.plainFwd, pitchInput, this.speedSmooth, this.plainVel);
+      }
       this.plainPos.x = this.rig.position.x + this.plainVel.x * dt + this.knockVel.x * dt;
       this.plainPos.y = this.rig.position.y + this.plainVel.y * dt + this.knockVel.y * dt;
       this.plainPos.z = this.rig.position.z + this.plainVel.z * dt + this.knockVel.z * dt;
