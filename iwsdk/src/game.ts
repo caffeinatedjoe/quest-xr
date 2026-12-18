@@ -35,6 +35,8 @@ import {
   CircleGeometry,
   DoubleSide,
   SRGBColorSpace,
+  LinearMipmapLinearFilter,
+  LinearFilter,
 } from '@iwsdk/core';
 import {
   MAX_SPEED,
@@ -129,7 +131,13 @@ function makeVignetteTexture(): CanvasTexture {
   g.addColorStop(1, 'rgba(0,0,0,0.92)');
   ctx.fillStyle = g;
   ctx.fillRect(0, 0, 256, 256);
-  return new CanvasTexture(canvas);
+  const tex = new CanvasTexture(canvas);
+  tex.colorSpace = SRGBColorSpace;
+  tex.generateMipmaps = true;
+  tex.minFilter = LinearMipmapLinearFilter;
+  tex.magFilter = LinearFilter;
+  tex.anisotropy = 4;
+  return tex;
 }
 
 export class QuidditchSystem extends createSystem({}) {
@@ -281,13 +289,12 @@ export class QuidditchSystem extends createSystem({}) {
     this.rendererRef.outputColorSpace = SRGBColorSpace;
     this.rendererRef.shadowMap.enabled = false;
     // Quest 2 render tuning (must be set before a session starts):
-    // native framebuffer scale, medium fixed foveation. The ?perf=1
-    // overlay shows the real frame rate on a headset so this can be
-    // tuned there (see docs/perf.md). 4x MSAA and multiviewStereo are
-    // owned by World.create; we do not add post-process or shadow maps.
+    // native framebuffer, foveation 0.68 (crisp center, GPU margin).
+    // World.create already enables 4x MSAA (`antialias: true`) and
+    // `multiviewStereo: true`. No post-process, no shadow maps.
     try {
       this.rendererRef.xr.setFramebufferScaleFactor(1.0);
-      this.rendererRef.xr.setFoveation(0.6);
+      this.rendererRef.xr.setFoveation(0.68);
     } catch {
       /* emulator without XR framebuffer control */
     }
@@ -412,6 +419,10 @@ export class QuidditchSystem extends createSystem({}) {
       this.perfCtx = canvas.getContext('2d')!;
       this.perfTexture = new CanvasTexture(canvas);
       this.perfTexture.colorSpace = SRGBColorSpace;
+      this.perfTexture.generateMipmaps = true;
+      this.perfTexture.minFilter = LinearMipmapLinearFilter;
+      this.perfTexture.magFilter = LinearFilter;
+      this.perfTexture.anisotropy = 4;
       this.perfPanel = new Mesh(
         new PlaneGeometry(0.54, 0.18),
         new MeshBasicMaterial({ map: this.perfTexture, transparent: true, depthTest: false, depthWrite: false })
@@ -479,6 +490,7 @@ export class QuidditchSystem extends createSystem({}) {
     this.stateEntity = this.world.createEntity();
     this.stateEntity.addComponent(GameState);
 
+    this.lockColorTextures();
     this.installDesktopInput();
 
     const w = window as unknown as Record<string, unknown>;
@@ -491,6 +503,36 @@ export class QuidditchSystem extends createSystem({}) {
       camera: this.cameraRef,
       snitch: this.snitch,
     };
+  }
+
+  // Trilinear mips + anisotropy 4, clamped to the GPU cap (Quest 2 is 16).
+  private lockColorTextures(): void {
+    const maxA = Math.min(4, this.rendererRef.capabilities.getMaxAnisotropy() || 4);
+    const lock = (tex: {
+      generateMipmaps: boolean;
+      minFilter: number;
+      magFilter: number;
+      anisotropy: number;
+    } | null | undefined): void => {
+      if (!tex) return;
+      tex.generateMipmaps = true;
+      tex.minFilter = LinearMipmapLinearFilter;
+      tex.magFilter = LinearFilter;
+      tex.anisotropy = Math.min(4, maxA);
+    };
+    const walk = (root: Object3D): void => {
+      root.traverse((obj) => {
+        const raw = (obj as Mesh).material;
+        if (!raw) return;
+        const list = Array.isArray(raw) ? raw : [raw];
+        for (const mat of list) {
+          lock((mat as { map?: Parameters<typeof lock>[0] }).map);
+        }
+      });
+    };
+    walk(this.sceneRef);
+    walk(this.cameraRef);
+    walk(this.rig);
   }
 
   private getState(): Record<string, unknown> {

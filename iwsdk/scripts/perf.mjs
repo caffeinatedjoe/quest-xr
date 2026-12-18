@@ -37,6 +37,8 @@ const CANVAS_TEXTURES = [
   [512, 128], // broom wood grain (hero ash/mahogany)
   [2048, 512], // highland mountain/loch backdrop (seamless 360°)
   [512, 512], // castle ashlar stone
+  // Phase 3 crowd / dragon / wind streaks / motes are vertex-colored
+  // or shader-only — no extra CanvasTextures.
 ];
 const textureMemMb = CANVAS_TEXTURES.reduce((a, [w, h]) => a + w * h * 4 * (4 / 3), 0) / 1048576;
 

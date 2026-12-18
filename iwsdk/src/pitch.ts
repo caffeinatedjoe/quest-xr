@@ -55,6 +55,9 @@ function canvas(w: number, h: number): [HTMLCanvasElement, CanvasRenderingContex
 function toTexture(c: HTMLCanvasElement): THREE.CanvasTexture {
   const t = new THREE.CanvasTexture(c);
   t.colorSpace = THREE.SRGBColorSpace;
+  t.generateMipmaps = true;
+  t.minFilter = THREE.LinearMipmapLinearFilter;
+  t.magFilter = THREE.LinearFilter;
   t.anisotropy = 4;
   return t;
 }
