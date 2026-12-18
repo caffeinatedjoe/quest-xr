@@ -22,7 +22,7 @@ const HOOP_Z = [-4.5, 0, 4.5];
 // DirectionalLight and (later) the baked PMREM hotspot.
 export const SUN_DIR = new THREE.Vector3(0.62, 0.28, -0.73).normalize();
 
-// Shader time uniforms (sky now; banners later). One write per frame.
+// Shader time uniforms (sky + GPU cloth). One write per frame, no CPU cloth.
 const timeUniforms: { value: number }[] = [];
 
 // House colour pairs (plain colours only, no crests): main + secondary.
@@ -107,31 +107,46 @@ function bakeGoldenHourEnvironment(scene: Scene, renderer: THREE.WebGLRenderer):
 
 function makeGrassTexture() {
   const [cv, ctx] = canvas(2048, 768);
-  const stripes = 20;
+  const stripes = 24;
+  const sw = cv.width / stripes;
   for (let i = 0; i < stripes; i++) {
-    ctx.fillStyle = i % 2 === 0 ? '#2f7d2e' : '#2a722b';
-    ctx.fillRect((cv.width / stripes) * i, 0, cv.width / stripes, cv.height);
+    const even = i % 2 === 0;
+    ctx.fillStyle = even ? '#2e7c2c' : '#236626';
+    ctx.fillRect(i * sw, 0, sw, cv.height);
+    ctx.fillStyle = even ? 'rgba(200,230,110,0.14)' : 'rgba(0,0,0,0.14)';
+    ctx.fillRect(i * sw, 0, 5, cv.height);
   }
-  ctx.fillStyle = 'rgba(0,0,0,0.06)';
-  for (let i = 0; i < 9000; i++) ctx.fillRect(Math.random() * cv.width, Math.random() * cv.height, 2, 2);
-  ctx.fillStyle = 'rgba(190,230,130,0.10)';
-  for (let i = 0; i < 5000; i++) ctx.fillRect(Math.random() * cv.width, Math.random() * cv.height, 2, 3);
-  ctx.fillStyle = 'rgba(130,105,60,0.08)';
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 22000; i++) {
+    const x = Math.random() * cv.width;
+    const y = Math.random() * cv.height;
+    ctx.fillStyle = Math.random() < 0.55 ? 'rgba(18,48,14,0.22)' : 'rgba(170,210,90,0.14)';
+    ctx.fillRect(x, y, 1, 2 + (Math.random() * 3) | 0);
+  }
+  const wear = (cx: number, cy: number, rx: number, ry: number, a: number) => {
+    const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, rx);
+    g.addColorStop(0, `rgba(96,74,38,${a})`);
+    g.addColorStop(0.45, `rgba(70,88,36,${a * 0.45})`);
+    g.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = g;
     ctx.beginPath();
-    ctx.ellipse(Math.random() * cv.width, Math.random() * cv.height, 20 + Math.random() * 60, 8 + Math.random() * 22, Math.random(), 0, Math.PI * 2);
+    ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
     ctx.fill();
-  }
-  ctx.strokeStyle = 'rgba(255,255,255,0.85)';
-  ctx.lineWidth = 7;
+  };
+  wear(96, cv.height / 2, 170, 120, 0.32);
+  wear(cv.width - 96, cv.height / 2, 170, 120, 0.32);
+  wear(cv.width / 2, cv.height / 2, 86, 52, 0.16);
+  ctx.strokeStyle = 'rgba(255,255,248,0.94)';
+  ctx.lineWidth = 8;
   ctx.beginPath();
-  ctx.arc(cv.width / 2, cv.height / 2, 92, 0, Math.PI * 2);
+  ctx.arc(cv.width / 2, cv.height / 2, 96, 0, Math.PI * 2);
   ctx.stroke();
   ctx.beginPath();
-  ctx.moveTo(cv.width / 2, 0);
-  ctx.lineTo(cv.width / 2, cv.height);
+  ctx.moveTo(cv.width / 2, 16);
+  ctx.lineTo(cv.width / 2, cv.height - 16);
   ctx.stroke();
-  ctx.strokeRect(20, 20, cv.width - 40, cv.height - 40);
+  ctx.strokeRect(22, 22, cv.width - 44, cv.height - 44);
+  ctx.strokeRect(22, cv.height * 0.28, 150, cv.height * 0.44);
+  ctx.strokeRect(cv.width - 172, cv.height * 0.28, 150, cv.height * 0.44);
   return toTexture(cv);
 }
 
@@ -178,40 +193,173 @@ function makeStoneTexture() {
   return toTexture(cv);
 }
 
-// Grayscale vertical fabric folds (near-white so instance colour shows),
-// with the banner silhouette cut by alpha: swallowtail notch for stand
-// banners, long point for tower drapes.
-function makeFabricTexture(w: number, h: number, pointed: boolean) {
+// Opaque grayscale folds (near-white so instance colour shows). Silhouette
+// is real geometry — no alphaTest/discard, so MSAA edges and early-Z stay clean.
+function makeFabricTexture(w: number, h: number): THREE.CanvasTexture {
   const [cv, ctx] = canvas(w, h);
-  ctx.clearRect(0, 0, w, h);
-  ctx.beginPath();
-  if (pointed) {
-    ctx.moveTo(4, 0); ctx.lineTo(w - 4, 0); ctx.lineTo(w - 4, h * 0.84);
-    ctx.lineTo(w / 2, h); ctx.lineTo(4, h * 0.84);
-  } else {
-    ctx.moveTo(4, 0); ctx.lineTo(w - 4, 0); ctx.lineTo(w - 4, h * 0.78);
-    ctx.lineTo(w * 0.62, h * 0.78); ctx.lineTo(w / 2, h * 0.62);
-    ctx.lineTo(w * 0.38, h * 0.78); ctx.lineTo(4, h * 0.78);
-  }
-  ctx.closePath();
-  ctx.save();
-  ctx.clip();
-  ctx.fillStyle = '#f4f4f4';
+  ctx.fillStyle = '#f2f2f2';
   ctx.fillRect(0, 0, w, h);
-  for (let x = 0; x < w; x += 30) {
-    const g = ctx.createLinearGradient(x, 0, x + 30, 0);
-    g.addColorStop(0, 'rgba(0,0,0,0.30)');
-    g.addColorStop(0.45, 'rgba(255,255,255,0.22)');
-    g.addColorStop(1, 'rgba(0,0,0,0.30)');
+  for (let x = 0; x < w; x += 28) {
+    const g = ctx.createLinearGradient(x, 0, x + 28, 0);
+    g.addColorStop(0, 'rgba(0,0,0,0.32)');
+    g.addColorStop(0.45, 'rgba(255,255,255,0.24)');
+    g.addColorStop(1, 'rgba(0,0,0,0.32)');
     ctx.fillStyle = g;
-    ctx.fillRect(x, 0, 30, h);
+    ctx.fillRect(x, 0, 28, h);
   }
   ctx.fillStyle = 'rgba(0,0,0,0.22)';
-  ctx.fillRect(0, 0, w, 10);
-  ctx.fillRect(0, h * (pointed ? 0.84 : 0.78) - 14, w, 14);
-  ctx.restore();
-  const t = toTexture(cv);
-  return t;
+  ctx.fillRect(0, 0, w, 12);
+  ctx.fillRect(0, h - 18, w, 18);
+  return toTexture(cv);
+}
+
+function insideFlag(u: number, v: number, kind: 'notch' | 'point'): boolean {
+  if (kind === 'notch') {
+    if (v < 0.20) return false;
+    if (v < 0.38) {
+      const t = (0.38 - v) / 0.18;
+      return Math.abs(u - 0.5) >= 0.13 * t;
+    }
+    return true;
+  }
+  if (v >= 0.16) return true;
+  return Math.abs(u - 0.5) <= 0.5 * (v / 0.16);
+}
+
+// Tapered flag grid: swallowtail notch or pointed hem. uv.y = 1 at the
+// pinned top, 0 at the free edge. Interior verts so the GPU wave has
+// something to bend; tris outside the silhouette are omitted.
+function makeFlagGeometry(
+  width: number,
+  height: number,
+  segsW: number,
+  segsH: number,
+  kind: 'notch' | 'point',
+): THREE.BufferGeometry {
+  const cols = segsW + 1;
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const colors: number[] = [];
+  const indices: number[] = [];
+  for (let j = 0; j <= segsH; j++) {
+    const v = j / segsH;
+    const y = -height * 0.5 + v * height;
+    const taper = 0.78 + 0.22 * v;
+    for (let i = 0; i <= segsW; i++) {
+      const u = i / segsW;
+      positions.push((u - 0.5) * width * taper, y, 0);
+      uvs.push(u, v);
+      const ao = 0.64 + 0.36 * v;
+      colors.push(ao, ao, ao);
+    }
+  }
+  for (let j = 0; j < segsH; j++) {
+    for (let i = 0; i < segsW; i++) {
+      const a = j * cols + i;
+      const b = a + 1;
+      const c = a + cols;
+      const d = c + 1;
+      const u0 = (i + 0.5) / segsW;
+      if (insideFlag(u0, (j + 0.33) / segsH, kind)) indices.push(a, b, c);
+      if (insideFlag(u0, (j + 0.66) / segsH, kind)) indices.push(b, d, c);
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(positions), 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(uvs), 2));
+  geo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(colors), 3));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+function makeClothMaterial(map: THREE.CanvasTexture, waveAmp: number): THREE.MeshStandardMaterial {
+  const uTime = { value: 0 };
+  const uWaveAmp = { value: waveAmp };
+  timeUniforms.push(uTime);
+  const mat = new THREE.MeshStandardMaterial({
+    map,
+    roughness: 0.88,
+    metalness: 0.04,
+    side: THREE.DoubleSide,
+    vertexColors: true,
+    envMapIntensity: 0.25,
+  });
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms['uTime'] = uTime;
+    shader.uniforms['uWaveAmp'] = uWaveAmp;
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        '#include <common>\nuniform float uTime;\nuniform float uWaveAmp;',
+      )
+      .replace(
+        '#include <begin_vertex>',
+        [
+          '#include <begin_vertex>',
+          '{',
+          '  float flap = 1.0 - uv.y;',
+          '  vec3 ipos = instanceMatrix[3].xyz;',
+          '  float phase = ipos.x * 0.11 + ipos.z * 0.07;',
+          '  float w1 = sin(uTime * 1.35 + phase + flap * 3.6 + uv.x * 1.7);',
+          '  float w2 = sin(uTime * 0.82 + phase * 1.37 + uv.x * 4.0);',
+          '  transformed.x += uWaveAmp * flap * (w1 * 0.85 + w2 * 0.35);',
+          '  transformed.z += uWaveAmp * flap * sin(uTime * 1.05 + phase + flap * 2.4) * 0.55;',
+          '}',
+        ].join('\n'),
+      );
+  };
+  mat.customProgramCacheKey = () => 'quest-cloth-v1-' + String(waveAmp);
+  return mat;
+}
+
+function bakeVertexAO(geo: THREE.BufferGeometry, mode: 'box' | 'apron'): void {
+  const pos = geo.attributes.position as THREE.BufferAttribute;
+  const n = pos.count;
+  const col = new Float32Array(n * 3);
+  if (mode === 'box') {
+    let ymin = Infinity;
+    let ymax = -Infinity;
+    let zmin = Infinity;
+    let zmax = -Infinity;
+    for (let i = 0; i < n; i++) {
+      const y = pos.getY(i);
+      const z = pos.getZ(i);
+      if (y < ymin) ymin = y;
+      if (y > ymax) ymax = y;
+      if (z < zmin) zmin = z;
+      if (z > zmax) zmax = z;
+    }
+    const ys = ymax - ymin || 1;
+    const zs = zmax - zmin || 1;
+    for (let i = 0; i < n; i++) {
+      const ty = (pos.getY(i) - ymin) / ys;
+      const tz = (pos.getZ(i) - zmin) / zs;
+      let ao = 0.58 + 0.42 * ty;
+      ao *= 0.84 + 0.16 * tz;
+      if (ty < 0.06) ao *= 0.68;
+      col[i * 3] = ao;
+      col[i * 3 + 1] = ao;
+      col[i * 3 + 2] = ao;
+    }
+  } else {
+    let rmax = 0;
+    for (let i = 0; i < n; i++) {
+      const r = Math.hypot(pos.getX(i), pos.getY(i));
+      if (r > rmax) rmax = r;
+    }
+    for (let i = 0; i < n; i++) {
+      const r = Math.hypot(pos.getX(i), pos.getY(i)) / (rmax || 1);
+      let ao = 0.94;
+      const ring = Math.abs(r - 0.155);
+      if (ring < 0.06) ao *= 0.72 + ring * 4.5;
+      if (r > 0.82) ao *= 0.86;
+      col[i * 3] = ao;
+      col[i * 3 + 1] = ao;
+      col[i * 3 + 2] = ao;
+    }
+  }
+  geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
 }
 
 // Golden-hour sky: warm gold/amber horizon into deep twilight zenith, a
@@ -358,29 +506,33 @@ function buildHoops(scene: Scene): Group {
   return group;
 }
 
-// Tiered wooden stands: plank-textured tier blocks, bench seats/backs,
-// support posts and top-rail railings (all trim in ONE unit-box
-// InstancedMesh with per-instance colour), plus large hanging banners
-// with secondary-colour top bands.
+// Tiered wooden stands: plank-textured tier blocks with baked vertex AO,
+// bench seats/backs, support posts and top-rail railings (all trim in ONE
+// unit-box InstancedMesh with per-instance colour), plus large hanging
+// house banners as real notched geometry, GPU-waved, no alphaTest.
 function buildStands(scene: Scene): { blocks: InstancedMesh; banners: InstancedMesh } {
   const segments = 44;
   const tiers = 4;
   const blockGeo = new THREE.BoxGeometry(7.7, 1.5, 2.3);
-  const blockMat = new THREE.MeshStandardMaterial({ map: makeWoodPlankTexture(), roughness: 0.92 });
+  bakeVertexAO(blockGeo, 'box');
+  const blockMat = new THREE.MeshStandardMaterial({
+    map: makeWoodPlankTexture(), roughness: 0.92, vertexColors: true,
+  });
   const blocks = new THREE.InstancedMesh(blockGeo, blockMat, segments * tiers);
   const trimCount = segments * tiers * 4 + segments * 7;
+  const trimGeo = new THREE.BoxGeometry(1, 1, 1);
+  bakeVertexAO(trimGeo, 'box');
   const trim = new THREE.InstancedMesh(
-    new THREE.BoxGeometry(1, 1, 1),
-    new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.85, metalness: 0.15 }),
+    trimGeo,
+    new THREE.MeshStandardMaterial({
+      color: 0xffffff, roughness: 0.85, metalness: 0.15, vertexColors: true,
+    }),
     trimCount,
   );
   const bannerCount = segments * 2;
   const banners = new THREE.InstancedMesh(
-    new THREE.PlaneGeometry(2.7, 4.3),
-    new THREE.MeshStandardMaterial({
-      map: makeFabricTexture(256, 384, false), roughness: 0.9,
-      side: THREE.DoubleSide, alphaTest: 0.5,
-    }),
+    makeFlagGeometry(2.7, 4.3, 8, 10, 'notch'),
+    makeClothMaterial(makeFabricTexture(256, 384), 0.14),
     bannerCount,
   );
   const bands = new THREE.InstancedMesh(
@@ -538,11 +690,8 @@ function buildTowers(scene: Scene): { boxes: InstancedMesh; drapes: InstancedMes
   });
   const finials = new THREE.InstancedMesh(new THREE.SphereGeometry(0.4, 12, 10), finialMat, corners.length);
   const drapes = new THREE.InstancedMesh(
-    new THREE.PlaneGeometry(4.9, 19),
-    new THREE.MeshStandardMaterial({
-      map: makeFabricTexture(256, 512, true), roughness: 0.9,
-      side: THREE.DoubleSide, alphaTest: 0.5,
-    }),
+    makeFlagGeometry(4.9, 19, 8, 14, 'point'),
+    makeClothMaterial(makeFabricTexture(256, 512), 0.28),
     corners.length * 2,
   );
   const m = new THREE.Matrix4();
@@ -683,9 +832,11 @@ export function buildPitch(scene: Scene, renderer: THREE.WebGLRenderer): PitchVi
   scene.add(makeSkyDome());
   bakeGoldenHourEnvironment(scene, renderer);
 
+  const apronGeo = new THREE.CircleGeometry(430, 40);
+  bakeVertexAO(apronGeo, 'apron');
   const apron = new THREE.Mesh(
-    new THREE.CircleGeometry(430, 40),
-    new THREE.MeshStandardMaterial({ color: 0x2c6e2a, roughness: 1 })
+    apronGeo,
+    new THREE.MeshStandardMaterial({ color: 0x2c6e2a, roughness: 1, vertexColors: true })
   );
   apron.rotation.x = -Math.PI / 2;
   apron.position.y = -0.05;
