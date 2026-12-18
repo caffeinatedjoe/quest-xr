@@ -29,7 +29,7 @@ import {
   Matrix4,
   Group,
   WebGLRenderer,
-  NoToneMapping,
+  ACESFilmicToneMapping,
   XROrigin,
   CanvasTexture,
   CircleGeometry,
@@ -91,6 +91,7 @@ import {
 } from './snitch-ai.js';
 import type { SnitchState } from './snitch-ai.js';
 import { buildPitch } from './pitch.js';
+import type { PitchVisual } from './pitch.js';
 import { buildBroom, BROOM_TIP_Z } from './broom.js';
 import { buildSnitch } from './snitch.js';
 import { createStartPanel, createBroomHud, createCaughtPanel } from './hud.js';
@@ -161,6 +162,7 @@ export class QuidditchSystem extends createSystem({}) {
   private wobbleTimer = 0;
   private bludgerHitCount = 0;
   private aiPlayers: ReturnType<typeof buildAiPlayers> | null = null;
+  private pitchVisual: PitchVisual | null = null;
 
   // ?perf=1 head-locked FPS overlay (off unless requested).
   private perfEnabled = false;
@@ -263,11 +265,15 @@ export class QuidditchSystem extends createSystem({}) {
     this.cameraRef = this.world.camera;
     this.sceneRef = this.world.scene;
     this.rendererRef = this.world.renderer;
-    this.rendererRef.toneMapping = NoToneMapping;
+    this.rendererRef.toneMapping = ACESFilmicToneMapping;
+    this.rendererRef.toneMappingExposure = 1.05;
+    this.rendererRef.outputColorSpace = SRGBColorSpace;
+    this.rendererRef.shadowMap.enabled = false;
     // Quest 2 render tuning (must be set before a session starts):
     // native framebuffer scale, medium fixed foveation. The ?perf=1
     // overlay shows the real frame rate on a headset so this can be
-    // tuned there (see docs/perf.md).
+    // tuned there (see docs/perf.md). 4x MSAA and multiviewStereo are
+    // owned by World.create; we do not add post-process or shadow maps.
     try {
       this.rendererRef.xr.setFramebufferScaleFactor(1.0);
       this.rendererRef.xr.setFoveation(0.6);
@@ -296,7 +302,7 @@ export class QuidditchSystem extends createSystem({}) {
       /* storage unavailable */
     }
 
-    buildPitch(this.sceneRef);
+    this.pitchVisual = buildPitch(this.sceneRef);
 
     // Broom + its HUD. Parent to the rig so a local hip placement
     // stays pinned under the player at any translation/yaw; a scene
@@ -794,6 +800,7 @@ export class QuidditchSystem extends createSystem({}) {
   update(delta: number): void {
     const dt = Math.min(Math.max(delta, 0), 0.05);
     this.simTime += dt;
+    this.pitchVisual?.update(this.simTime);
     if (dt > 0) this.fpsEmaMs += (dt * 1000 - this.fpsEmaMs) * 0.05;
     if (this.slowTimer > 0) this.slowTimer -= dt;
     const presenting = this.world.session != null;

@@ -2,9 +2,10 @@
 // striped grass oval, tiered wooden stands with bench rows, railings,
 // support posts and large hanging house-colour banners, four TALL corner
 // towers with long drapes, conical roofs and spectator platforms, golden
-// hoops on very tall poles, an overcast cloudy sky dome (procedural
-// shader noise) and hazy distant Highland hills. Everything repeated is
-// InstancedMesh: ~8 extra draw calls over the previous build.
+// hoops on very tall poles, a golden-hour sky dome (warm horizon, sun
+// disc, drifting procedural clouds) and hazy distant Highland hills.
+// Everything repeated is InstancedMesh. Quest 2: no post process, no
+// shadow maps, no extra per-frame passes.
 
 import * as THREE from '@iwsdk/core';
 import type { Scene, Group, Mesh, InstancedMesh } from '@iwsdk/core';
@@ -15,6 +16,14 @@ export const HOOP_HEIGHTS = [12, 16, 20];
 export const HOOP_DIAMETER = 3.4;
 const HOOP_X = 52; // hoops sit just inside each end of the oval
 const HOOP_Z = [-4.5, 0, 4.5];
+
+// Golden-hour sun: ~16° elevation, front-right of the default -Z view
+// so the disc and Mie glow are visible on spawn. Shared with the
+// DirectionalLight and (later) the baked PMREM hotspot.
+export const SUN_DIR = new THREE.Vector3(0.62, 0.28, -0.73).normalize();
+
+// Shader time uniforms (sky now; banners later). One write per frame.
+const timeUniforms: { value: number }[] = [];
 
 // House colour pairs (plain colours only, no crests): main + secondary.
 const HOUSE_PAIRS: [number, number][] = [
@@ -147,20 +156,29 @@ function makeFabricTexture(w: number, h: number, pointed: boolean) {
   return t;
 }
 
-// Overcast Highland sky: grey-blue gradient, mist at the horizon, and
-// soft procedural cloud variation (two-octave value noise projected on
-// the dome direction). Static (no time uniform) so it never shimmers.
+// Golden-hour sky: warm gold/amber horizon into deep twilight zenith, a
+// visible sun disc with cheap Mie + Rayleigh glow aligned to SUN_DIR,
+// and two layers of slowly drifting fbm clouds. One draw, no extra
+// targets; uTime is the only per-frame write. Outputs linear-ish HDR
+// so ACESFilmicToneMapping can compress the disc without a bloom pass.
 function makeSkyDome() {
-  const geo = new THREE.SphereGeometry(420, 24, 12);
+  const uTime = { value: 0 };
+  timeUniforms.push(uTime);
+  const geo = new THREE.SphereGeometry(420, 32, 16);
   const mat = new THREE.ShaderMaterial({
     side: THREE.BackSide,
     depthWrite: false,
+    fog: false,
+    toneMapped: true,
     uniforms: {
-      top: { value: new THREE.Color(0x7d8fa3) },
-      mid: { value: new THREE.Color(0xaebbc0) },
-      bottom: { value: new THREE.Color(0xc6cdb8) },
-      cloudLight: { value: new THREE.Color(0xe4e9e6) },
-      cloudDark: { value: new THREE.Color(0xb6c3cd) },
+      uTime,
+      uSunDir: { value: SUN_DIR.clone() },
+      zenith: { value: new THREE.Color(0x1a2748) },
+      horizon: { value: new THREE.Color(0xf0b060) },
+      ground: { value: new THREE.Color(0xc9a070) },
+      sunColor: { value: new THREE.Color(0xffd090) },
+      cloudLight: { value: new THREE.Color(0xffe8c8) },
+      cloudDark: { value: new THREE.Color(0x6a5a68) },
     },
     vertexShader: [
       'varying vec3 vPos;',
@@ -170,8 +188,10 @@ function makeSkyDome() {
       '}',
     ].join('\n'),
     fragmentShader: [
-      'uniform vec3 top; uniform vec3 mid; uniform vec3 bottom;',
-      'uniform vec3 cloudLight; uniform vec3 cloudDark;',
+      'uniform float uTime;',
+      'uniform vec3 uSunDir;',
+      'uniform vec3 zenith; uniform vec3 horizon; uniform vec3 ground;',
+      'uniform vec3 sunColor; uniform vec3 cloudLight; uniform vec3 cloudDark;',
       'varying vec3 vPos;',
       'float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }',
       'float noise(vec2 p){',
@@ -180,23 +200,39 @@ function makeSkyDome() {
       '  return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), u.x),',
       '             mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x), u.y);',
       '}',
+      'float fbm(vec2 p){',
+      '  float v = 0.0; float a = 0.5;',
+      '  v += a * noise(p); p = p * 2.03 + 17.1; a *= 0.5;',
+      '  v += a * noise(p); p = p * 2.01 - 9.4; a *= 0.5;',
+      '  v += a * noise(p);',
+      '  return v;',
+      '}',
       'void main() {',
       '  vec3 d = normalize(vPos);',
       '  float h = d.y;',
-      '  vec3 c = h > 0.12 ? mix(mid, top, smoothstep(0.12, 0.65, h))',
-      '                    : mix(bottom, mid, smoothstep(-0.08, 0.12, h));',
-      '  vec2 p = d.xz / (abs(h) + 0.35);',
-      '  float n = noise(p * 8.0) * 0.62 + noise(p * 16.0) * 0.38;',
-      '  vec3 cloud = mix(cloudDark, cloudLight, smoothstep(0.32, 0.72, n));',
-      '  float cmask = smoothstep(-0.02, 0.28, h) * 0.16;',
-      '  c = mix(c, cloud, cmask);',
-      '  c = mix(c, bottom, smoothstep(0.12, -0.05, h) * 0.7);',
+      '  vec3 c = mix(horizon, zenith, smoothstep(-0.02, 0.72, h));',
+      '  c = mix(ground, c, smoothstep(-0.18, 0.05, h));',
+      '  float mu = max(dot(d, normalize(uSunDir)), 0.0);',
+      '  float mie = pow(mu, 8.0) * 0.35 + pow(mu, 32.0) * 0.55 + pow(mu, 128.0) * 0.8;',
+      '  float rayleigh = exp(-abs(h) * 5.0) * pow(mu, 3.0) * 0.65;',
+      '  float disc = smoothstep(0.9975, 0.9994, mu);',
+      '  c += sunColor * (mie + rayleigh);',
+      '  c += sunColor * disc * 3.5;',
+      '  vec2 p = d.xz / max(h + 0.16, 0.06);',
+      '  float c1 = fbm(p * 2.2 + vec2(uTime * 0.011, uTime * 0.006));',
+      '  float c2 = fbm(p * 4.6 - vec2(uTime * 0.017, -uTime * 0.008) + 13.0);',
+      '  float cloud = smoothstep(0.40, 0.74, c1 * 0.62 + c2 * 0.38);',
+      '  float cmask = smoothstep(0.02, 0.18, h) * smoothstep(0.82, 0.32, h);',
+      '  vec3 cloudCol = mix(cloudDark, cloudLight, c2);',
+      '  cloudCol += sunColor * 0.22 * pow(mu, 4.0);',
+      '  c = mix(c, cloudCol, cloud * cmask * 0.78);',
       '  gl_FragColor = vec4(c, 1.0);',
       '}',
     ].join('\n'),
   });
   const dome = new THREE.Mesh(geo, mat);
   dome.renderOrder = -10;
+  dome.frustumCulled = false;
   return dome;
 }
 
@@ -562,13 +598,25 @@ function buildHills(scene: Scene): InstancedMesh {
   return hills;
 }
 
-export function buildPitch(scene: Scene): { field: Mesh; hoops: Group; stands: { blocks: InstancedMesh; banners: InstancedMesh }; towers: { boxes: InstancedMesh; drapes: InstancedMesh }; hills: InstancedMesh } {
-  scene.fog = new THREE.Fog(0xa9b39e, 90, 500);
+export type PitchVisual = {
+  field: Mesh;
+  hoops: Group;
+  stands: { blocks: InstancedMesh; banners: InstancedMesh };
+  towers: { boxes: InstancedMesh; drapes: InstancedMesh };
+  hills: InstancedMesh;
+  update: (time: number) => void;
+};
 
-  const hemi = new THREE.HemisphereLight(0xc3cfdd, 0x51753f, 1.55);
+export function buildPitch(scene: Scene): PitchVisual {
+  // Warm horizon-matched fog: distant hills and the bowl recede into
+  // the same amber haze as the sky (linear color; ACES compresses it).
+  scene.fog = new THREE.Fog(0xc4a070, 70, 460);
+
+  const hemi = new THREE.HemisphereLight(0x7a90c4, 0x8a5a28, 0.95);
   scene.add(hemi);
-  const sun = new THREE.DirectionalLight(0xf5efdd, 1.6);
-  sun.position.set(60, 90, 30);
+  const sun = new THREE.DirectionalLight(0xffc878, 1.28);
+  sun.position.copy(SUN_DIR).multiplyScalar(120);
+  sun.castShadow = false;
   scene.add(sun);
 
   scene.add(makeSkyDome());
@@ -593,5 +641,10 @@ export function buildPitch(scene: Scene): { field: Mesh; hoops: Group; stands: {
   const stands = buildStands(scene);
   const towers = buildTowers(scene);
   const hills = buildHills(scene);
-  return { field, hoops, stands, towers, hills };
+  return {
+    field, hoops, stands, towers, hills,
+    update(time: number) {
+      for (let i = 0; i < timeUniforms.length; i++) timeUniforms[i]!.value = time;
+    },
+  };
 }
