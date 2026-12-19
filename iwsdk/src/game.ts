@@ -68,6 +68,17 @@ import {
 } from './flight.js';
 import type { Vec3Like } from './flight.js';
 import {
+  createMobileFlightState,
+  resetMobileFlight,
+  beginMobileTouch,
+  moveMobileTouch,
+  endMobileTouch,
+  stepMobileFlight,
+  mobileStickRadiusPx,
+  quatForward,
+} from './mobile-flight.js';
+import type { MobileFlightState, MobileFlightStepInput } from './mobile-flight.js';
+import {
   BROOM_CONTROL_CONFIG,
   computePivot,
   gripPointFromHands,
@@ -221,6 +232,25 @@ export class QuidditchSystem extends createSystem({}) {
   private desktopStarted = false;
   private desktopPitchDeg = 0;
   private desktopThrottle = 0;
+
+  // Mobile touch-to-fly state (non-XR touch devices only).
+  private mobileFlight: MobileFlightState = createMobileFlightState();
+  private mobileActive = false;
+  private mobileTouchId: number | null = null;
+  private mobileHintEl: HTMLDivElement | null = null;
+  private mobileStickEl: HTMLDivElement | null = null;
+  private mobileNubEl: HTMLDivElement | null = null;
+  private mobileStepInput: MobileFlightStepInput = {
+    dt: 0,
+    viewportWidth: 390,
+    viewportHeight: 844,
+    pos: { x: 0, y: 0, z: 0 },
+    floorY: 0,
+    maxY: RIG_BOUNDS.maxY,
+    boundaryTurnDeg: 0,
+    speedScale: 1,
+    maxSpeed: MAX_SPEED,
+  };
 
   // Flight/game state (source main.js equivalents).
   private simTime = 0;
@@ -789,18 +819,154 @@ export class QuidditchSystem extends createSystem({}) {
     };
   }
 
+  private hideMobileOverlay(): void {
+    if (this.mobileStickEl) this.mobileStickEl.style.display = 'none';
+    if (this.mobileHintEl) this.mobileHintEl.style.opacity = '0';
+  }
+
+  private exitMobileToDesktop(): void {
+    if (!this.mobileActive) return;
+    quatForward(this.mobileFlight.quat, this.plainFwd);
+    const horiz = Math.hypot(this.plainFwd.x, this.plainFwd.z);
+    if (horiz > 1e-4) {
+      this.rig.rotation.y = Math.atan2(-this.plainFwd.x, -this.plainFwd.z);
+    }
+    this.desktopPitchDeg = Math.max(-45, Math.min(45, Math.asin(Math.max(-1, Math.min(1, this.plainFwd.y))) * (180 / Math.PI)));
+    this.cameraRef.quaternion.identity();
+    this.cameraRef.rotation.set((this.desktopPitchDeg * Math.PI) / 180, 0, 0);
+    this.mobileActive = false;
+    this.mobileTouchId = null;
+    endMobileTouch(this.mobileFlight);
+    if (this.mobileStickEl) this.mobileStickEl.style.display = 'none';
+  }
+
   private installDesktopInput(): void {
+    const dom = this.rendererRef.domElement;
+    dom.style.touchAction = 'none';
+
+    // Lightweight DOM-only mobile hint & virtual thumb-stick ring (zero WebGL draws).
+    if (!this.viewMode && typeof document !== 'undefined') {
+      const isTouchCapable =
+        'ontouchstart' in window || (navigator.maxTouchPoints ?? 0) > 0;
+      if (isTouchCapable) {
+        const hint = document.createElement('div');
+        hint.textContent = 'Hold & drag to fly';
+        hint.style.cssText = [
+          'position:fixed',
+          'bottom:28px',
+          'left:50%',
+          'transform:translateX(-50%)',
+          'z-index:10',
+          'pointer-events:none',
+          'padding:8px 16px',
+          'border-radius:999px',
+          'background:rgba(16,20,24,0.68)',
+          'border:1px solid rgba(255,215,119,0.45)',
+          'color:#ffd777',
+          'font:600 14px/1.2 system-ui,-apple-system,sans-serif',
+          'letter-spacing:0.02em',
+          'transition:opacity 0.35s ease',
+          'opacity:1',
+        ].join(';');
+        document.body.appendChild(hint);
+        this.mobileHintEl = hint;
+      }
+
+      const stick = document.createElement('div');
+      stick.style.cssText = [
+        'position:fixed',
+        'left:0',
+        'top:0',
+        'width:112px',
+        'height:112px',
+        'margin-left:-56px',
+        'margin-top:-56px',
+        'border-radius:50%',
+        'border:2px solid rgba(255,215,119,0.38)',
+        'background:rgba(16,20,24,0.18)',
+        'pointer-events:none',
+        'z-index:10',
+        'display:none',
+        'box-sizing:border-box',
+      ].join(';');
+      const nub = document.createElement('div');
+      nub.style.cssText = [
+        'position:absolute',
+        'left:50%',
+        'top:50%',
+        'width:34px',
+        'height:34px',
+        'margin-left:-17px',
+        'margin-top:-17px',
+        'border-radius:50%',
+        'background:rgba(255,215,119,0.55)',
+        'border:1px solid rgba(255,244,210,0.75)',
+        'box-sizing:border-box',
+      ].join(';');
+      stick.appendChild(nub);
+      document.body.appendChild(stick);
+      this.mobileStickEl = stick;
+      this.mobileNubEl = nub;
+    }
+
+    const updateStickVisual = (anchorX: number, anchorY: number, curX: number, curY: number): void => {
+      if (!this.mobileStickEl || !this.mobileNubEl) return;
+      const radius = mobileStickRadiusPx(window.innerWidth || 390, window.innerHeight || 844);
+      const visualR = Math.min(56, radius * 0.55);
+      const dx = curX - anchorX;
+      const dy = curY - anchorY;
+      const dist = Math.hypot(dx, dy);
+      const scale = dist > radius && dist > 1e-6 ? visualR / dist : visualR / Math.max(1, radius);
+      const ox = dist > 1e-6 ? dx * scale : 0;
+      const oy = dist > 1e-6 ? dy * scale : 0;
+      this.mobileStickEl.style.display = 'block';
+      this.mobileStickEl.style.transform = `translate3d(${anchorX}px, ${anchorY}px, 0)`;
+      this.mobileNubEl.style.transform = `translate3d(${ox}px, ${oy}px, 0)`;
+    };
+
     const onKeyDown = (ev: KeyboardEvent): void => {
       this.keys.add(ev.code);
-      if (isDesktopMovementCode(ev.code)) this.desktopStarted = true;
+      if (isDesktopMovementCode(ev.code)) {
+        this.exitMobileToDesktop();
+        this.desktopStarted = true;
+      }
       if (ev.code === 'Space') ev.preventDefault();
       this.audio.ensure();
     };
     const onKeyUp = (ev: KeyboardEvent): void => {
       this.keys.delete(ev.code);
     };
-    const dom = this.rendererRef.domElement;
     const onPointerDown = (ev: PointerEvent): void => {
+      if (ev.pointerType === 'touch') {
+        if (this.viewMode || this.world.session != null) return;
+        if (ev.target !== dom) return;
+        if (this.mobileTouchId !== null) return;
+        ev.preventDefault();
+        this.audio.ensure();
+        if (!this.mobileActive) {
+          resetMobileFlight(
+            this.mobileFlight,
+            this.rig.rotation.y,
+            (this.desktopPitchDeg * Math.PI) / 180,
+          );
+          this.rig.rotation.set(0, 0, 0);
+          this.mobileActive = true;
+          this.desktopStarted = false;
+          this.desktopThrottle = 0;
+          this.fxUniforms['uStartAlpha']!.value = 0;
+        }
+        this.mobileTouchId = ev.pointerId;
+        beginMobileTouch(this.mobileFlight, ev.clientX, ev.clientY);
+        if (this.mobileHintEl) this.mobileHintEl.style.opacity = '0';
+        updateStickVisual(ev.clientX, ev.clientY, ev.clientX, ev.clientY);
+        try {
+          dom.setPointerCapture(ev.pointerId);
+        } catch {
+          /* pointer capture unavailable */
+        }
+        return;
+      }
+      this.exitMobileToDesktop();
       this.audio.ensure();
       if (!this.viewMode && this.world.session == null) {
         try {
@@ -813,11 +979,35 @@ export class QuidditchSystem extends createSystem({}) {
       this.lastPointer.x = ev.clientX;
       this.lastPointer.y = ev.clientY;
     };
-    const onPointerUp = (): void => {
+    const onPointerMove = (ev: PointerEvent): void => {
+      if (ev.pointerType !== 'touch' || ev.pointerId !== this.mobileTouchId) return;
+      if (this.viewMode || this.world.session != null) return;
+      moveMobileTouch(this.mobileFlight, ev.clientX, ev.clientY);
+      updateStickVisual(
+        this.mobileFlight.anchorX,
+        this.mobileFlight.anchorY,
+        ev.clientX,
+        ev.clientY,
+      );
+    };
+    const endTouchIfMatch = (ev: PointerEvent): boolean => {
+      if (ev.pointerType !== 'touch') return false;
+      if (ev.pointerId === this.mobileTouchId) {
+        this.mobileTouchId = null;
+        endMobileTouch(this.mobileFlight);
+        if (this.mobileStickEl) this.mobileStickEl.style.display = 'none';
+      }
+      return true;
+    };
+    const onPointerUp = (ev: PointerEvent): void => {
+      if (endTouchIfMatch(ev)) return;
       this.dragging = false;
     };
+    const onPointerCancel = (ev: PointerEvent): void => {
+      endTouchIfMatch(ev);
+    };
     const onMouseMove = (ev: MouseEvent): void => {
-      if (this.viewMode || this.world.session != null) return;
+      if (this.viewMode || this.world.session != null || this.mobileActive) return;
       const locked = document.pointerLockElement === dom;
       let dx = 0;
       let dy = 0;
@@ -840,14 +1030,23 @@ export class QuidditchSystem extends createSystem({}) {
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
     dom.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerCancel);
     window.addEventListener('mousemove', onMouseMove);
     this.cleanupFuncs.push(() => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
       dom.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerCancel);
       window.removeEventListener('mousemove', onMouseMove);
+      this.mobileHintEl?.remove();
+      this.mobileStickEl?.remove();
+      this.mobileHintEl = null;
+      this.mobileStickEl = null;
+      this.mobileNubEl = null;
     });
   }
 
@@ -1002,6 +1201,18 @@ export class QuidditchSystem extends createSystem({}) {
   // while the origin moved. Grip One Euro already damps hand jitter.
   private applyBroomTransform(_dt: number, presenting: boolean): void {
     if (this.viewMode) return;
+    if (!presenting && this.mobileActive) {
+      const rq = this.mobileFlight.renderQuat;
+      this.tmpQuat.set(rq.x, rq.y, rq.z, rq.w);
+      // 0.8 m below and 0.09 m forward of the camera in rider-local space
+      // (matches neutral desktop pose (0, 0.8, -0.09) when level at camera (0, 1.6, 0)).
+      this.tmpC.set(0, -0.8, -0.09).applyQuaternion(this.tmpQuat).add(this.cameraRef.position);
+      this.broom.position.copy(this.tmpC);
+      this.broom.quaternion.copy(this.tmpQuat);
+      this.broomDirV.set(0, 0, -1).applyQuaternion(this.tmpQuat);
+      this.broomDirSmooth.copy(this.broomDirV);
+      return;
+    }
     if (!presenting) {
       const pitchRad = (this.desktopPitchDeg * Math.PI) / 180;
       this.plainFallbackDir.x = 0;
@@ -1140,6 +1351,16 @@ export class QuidditchSystem extends createSystem({}) {
       this.gripLost.v = 0;
       this.handSampleOk = [false, false];
       this.broomDirSmooth.set(0, 0, -1);
+      // Cleanly reset mobile touch-flight state and camera orientation so VR
+      // comfort rules (rig only yaws & translates) are never affected.
+      if (this.mobileActive || this.mobileTouchId !== null) {
+        this.mobileActive = false;
+        this.mobileTouchId = null;
+        resetMobileFlight(this.mobileFlight);
+        this.cameraRef.quaternion.identity();
+        this.cameraRef.rotation.set(0, 0, 0);
+      }
+      this.hideMobileOverlay();
     } else if (!presenting && this.wasPresenting) {
       this.audio.stopBuzz();
       this.audio.setActive(false);
@@ -1367,11 +1588,65 @@ export class QuidditchSystem extends createSystem({}) {
       this.updatePivotSmooth(dt);
     }
 
-    // Bludger hit: brief slowdown (never a stop, never death).
-    if (this.slowTimer > 0) targetSpeed *= 0.45;
-    this.speedSmooth = Math.max(0, smooth(this.speedSmooth, targetSpeed, dt, SPEED_SMOOTHNESS));
-    this.turnSmooth = smooth(this.turnSmooth, targetTurn, dt, TURN_SMOOTHNESS);
-    if (!this.viewMode) {
+    if (!this.viewMode && !presenting && this.mobileActive) {
+      this.heldGrip = false;
+      this.held = this.mobileFlight.holding;
+      quatForward(this.mobileFlight.quat, this.plainFwd);
+      const curFloorY = flightFloorY(
+        this.rig.position.x,
+        this.rig.position.z,
+        terrainHeight(this.rig.position.x, this.rig.position.z),
+        RIG_BOUNDS.minY,
+      );
+      let boundaryTurnDeg = boundaryTurnRateDeg(
+        this.rig.position, this.plainFwd, FLIGHT_SOFT_RADII,
+      );
+      if (this.wobbleTimer > 0) {
+        this.wobbleTimer -= dt;
+        const wobDeg = Math.sin(this.simTime * 9) * 32 * Math.max(0, this.wobbleTimer / 0.9);
+        boundaryTurnDeg += wobDeg;
+      }
+      const mi = this.mobileStepInput;
+      mi.dt = dt;
+      mi.viewportWidth = window.innerWidth || 390;
+      mi.viewportHeight = window.innerHeight || 844;
+      mi.pos.x = this.rig.position.x;
+      mi.pos.y = this.rig.position.y;
+      mi.pos.z = this.rig.position.z;
+      mi.floorY = curFloorY;
+      mi.maxY = RIG_BOUNDS.maxY;
+      mi.boundaryTurnDeg = boundaryTurnDeg;
+      mi.speedScale = this.slowTimer > 0 ? 0.45 : 1;
+      mi.maxSpeed = MAX_SPEED;
+      stepMobileFlight(this.mobileFlight, mi, this.plainVel, this.plainFwd);
+      this.speedSmooth = this.mobileFlight.speed;
+      this.turnSmooth = this.mobileFlight.yawRateDeg;
+      applyCeilingEase(this.rig.position.y, this.plainVel, RIG_BOUNDS.maxY);
+      boundaryInwardDrift(
+        this.rig.position, this.speedSmooth, FLIGHT_SOFT_RADII, this.plainDrift,
+      );
+      this.plainPos.x = this.rig.position.x + (this.plainVel.x + this.plainDrift.x + this.knockVel.x) * dt;
+      this.plainPos.y = this.rig.position.y + (this.plainVel.y + this.knockVel.y) * dt;
+      this.plainPos.z = this.rig.position.z + (this.plainVel.z + this.plainDrift.z + this.knockVel.z) * dt;
+      this.scratchBounds.minY = flightFloorY(
+        this.plainPos.x,
+        this.plainPos.z,
+        terrainHeight(this.plainPos.x, this.plainPos.z),
+        RIG_BOUNDS.minY,
+      );
+      this.scratchBounds.maxY = RIG_BOUNDS.maxY;
+      applySoftBounds(this.plainPos, this.plainVel, FLIGHT_HARD_RADII, this.scratchBounds);
+      this.rig.position.set(this.plainPos.x, this.plainPos.y, this.plainPos.z);
+      this.rig.rotation.set(0, 0, 0);
+      const rq = this.mobileFlight.renderQuat;
+      this.cameraRef.quaternion.set(rq.x, rq.y, rq.z, rq.w);
+      const knockDecay = Math.exp(-3.2 * dt);
+      this.knockVel.multiplyScalar(knockDecay);
+    } else if (!this.viewMode) {
+      // Bludger hit: brief slowdown (never a stop, never death).
+      if (this.slowTimer > 0) targetSpeed *= 0.45;
+      this.speedSmooth = Math.max(0, smooth(this.speedSmooth, targetSpeed, dt, SPEED_SMOOTHNESS));
+      this.turnSmooth = smooth(this.turnSmooth, targetTurn, dt, TURN_SMOOTHNESS);
       // Fly along the headset-tied heading (rig yaw + body yaw), not
       // a stale origin -Z. A user who has physically turned around
       // therefore flies the way they face. Re-read origin yaw here
@@ -1496,7 +1771,7 @@ export class QuidditchSystem extends createSystem({}) {
     this.atmosphere?.update(this.simTime, this.speedSmooth);
     this.fxUniforms['uTime']!.value = this.simTime;
     this.fxUniforms['uSpeed']!.value = this.speedSmooth;
-    this.audio.setActive(presenting || this.desktopStarted);
+    this.audio.setActive(presenting || this.desktopStarted || this.mobileActive);
     this.audio.setSpeed(this.speedSmooth);
     this.audio.setCrowdExcitement(this.excitement);
 
