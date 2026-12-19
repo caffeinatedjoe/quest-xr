@@ -244,7 +244,6 @@ export class QuidditchSystem extends createSystem({}) {
   private mobileFlight: MobileFlightState = createMobileFlightState();
   private mobileActive = false;
   private mobileTouchId: number | null = null;
-  private mobileHintEl: HTMLDivElement | null = null;
   private mobileStickEl: HTMLDivElement | null = null;
   private mobileNubEl: HTMLDivElement | null = null;
   private mobileStepInput: MobileFlightStepInput = {
@@ -848,7 +847,6 @@ export class QuidditchSystem extends createSystem({}) {
 
   private hideMobileOverlay(): void {
     if (this.mobileStickEl) this.mobileStickEl.style.display = 'none';
-    if (this.mobileHintEl) this.mobileHintEl.style.opacity = '0';
   }
 
   private exitMobileToDesktop(): void {
@@ -871,34 +869,8 @@ export class QuidditchSystem extends createSystem({}) {
     const dom = this.rendererRef.domElement;
     dom.style.touchAction = 'none';
 
-    // Lightweight DOM-only mobile hint & virtual thumb-stick ring (zero WebGL draws).
+    // Lightweight DOM-only virtual thumb-stick ring (zero WebGL draws).
     if (!this.viewMode && typeof document !== 'undefined') {
-      const isTouchCapable =
-        'ontouchstart' in window || (navigator.maxTouchPoints ?? 0) > 0;
-      if (isTouchCapable) {
-        const hint = document.createElement('div');
-        hint.textContent = 'Hold & drag to fly';
-        hint.style.cssText = [
-          'position:fixed',
-          'bottom:28px',
-          'left:50%',
-          'transform:translateX(-50%)',
-          'z-index:10',
-          'pointer-events:none',
-          'padding:8px 16px',
-          'border-radius:999px',
-          'background:rgba(16,20,24,0.68)',
-          'border:1px solid rgba(255,215,119,0.45)',
-          'color:#ffd777',
-          'font:600 14px/1.2 system-ui,-apple-system,sans-serif',
-          'letter-spacing:0.02em',
-          'transition:opacity 0.35s ease',
-          'opacity:1',
-        ].join(';');
-        document.body.appendChild(hint);
-        this.mobileHintEl = hint;
-      }
-
       const stick = document.createElement('div');
       stick.style.cssText = [
         'position:fixed',
@@ -984,7 +956,6 @@ export class QuidditchSystem extends createSystem({}) {
         }
         this.mobileTouchId = ev.pointerId;
         beginMobileTouch(this.mobileFlight, ev.clientX, ev.clientY);
-        if (this.mobileHintEl) this.mobileHintEl.style.opacity = '0';
         updateStickVisual(ev.clientX, ev.clientY, ev.clientX, ev.clientY);
         try {
           dom.setPointerCapture(ev.pointerId);
@@ -1069,9 +1040,7 @@ export class QuidditchSystem extends createSystem({}) {
       window.removeEventListener('pointerup', onPointerUp);
       window.removeEventListener('pointercancel', onPointerCancel);
       window.removeEventListener('mousemove', onMouseMove);
-      this.mobileHintEl?.remove();
       this.mobileStickEl?.remove();
-      this.mobileHintEl = null;
       this.mobileStickEl = null;
       this.mobileNubEl = null;
     });
