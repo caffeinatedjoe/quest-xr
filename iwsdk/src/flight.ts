@@ -62,6 +62,17 @@ export interface Vec3Like { x: number; y: number; z: number }
 export const PITCH_BOUNDS = { minY: 0, maxY: 28 };
 // Oval pitch outline the player is soft-walled inside (metres).
 export const PITCH_RADII = { x: 60, z: 22.5 };
+// Expanded playable flight area (~1 stadium-width beyond the exterior
+// stadium walls, which sit at rx ≈ 78 m, rz ≈ 40 m).
+export const FLIGHT_SOFT_RADII = { x: 155, z: 115 };
+// Last-resort outer safety envelope if pushed far past the turn-back zone.
+export const FLIGHT_HARD_RADII = { x: 190, z: 145 };
+// Expanded vertical flight envelope (metres).
+export const FLIGHT_BOUNDS = { minY: 0, maxY: 55 };
+export const BOUNDARY_MAX_TURN_DEG_PER_SEC = 105;
+export const BOUNDARY_EXCESS_SPAN = 0.22;
+export const TERRAIN_CLEARANCE_M = 1.5;
+export const CEILING_EASE_BAND_M = 6;
 
 export function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
@@ -274,4 +285,122 @@ export function applySoftBounds(pos: Vec3Like, vel: Vec3Like, radii: { x: number
     hit = true;
   }
   return hit;
+}
+
+function smoothstep01(t: number): number {
+  const c = clamp(t, 0, 1);
+  return c * c * (3 - 2 * c);
+}
+
+// Smooth progressive turn-back yaw rate (deg/s, positive = turn right)
+// when the player flies past the soft ellipse (e > 1.0). Returns 0
+// inside the soft ellipse, ramps up to BOUNDARY_MAX_TURN_DEG_PER_SEC
+// at full excess, and eases smoothly back to 0 once the player's
+// heading is pointing back inward toward the stadium center (0, 0).
+export function boundaryTurnRateDeg(
+  pos: Vec3Like,
+  forward: Vec3Like,
+  softRadii: { x: number; z: number } | null = FLIGHT_SOFT_RADII,
+): number {
+  const rx = (softRadii && softRadii.x) || FLIGHT_SOFT_RADII.x;
+  const rz = (softRadii && softRadii.z) || FLIGHT_SOFT_RADII.z;
+  const e = (pos.x * pos.x) / (rx * rx) + (pos.z * pos.z) / (rz * rz);
+  if (!(e > 1)) return 0;
+
+  const excess = smoothstep01((Math.sqrt(e) - 1) / BOUNDARY_EXCESS_SPAN);
+  if (excess <= 0) return 0;
+
+  const posLen = Math.hypot(pos.x, pos.z);
+  const fwdLen = Math.hypot(forward.x, forward.z);
+  if (posLen < 1e-6 || fwdLen < 1e-6) return 0;
+
+  const inX = -pos.x / posLen;
+  const inZ = -pos.z / posLen;
+  const fwdX = forward.x / fwdLen;
+  const fwdZ = forward.z / fwdLen;
+
+  const dot = clamp(fwdX * inX + fwdZ * inZ, -1, 1);
+  let headingFactor = 1;
+  if (dot > 0.5) {
+    headingFactor = 1 - smoothstep01((dot - 0.5) / 0.45);
+  }
+  if (headingFactor <= 0) return 0;
+
+  const fwdYawDeg = Math.atan2(fwdX, -fwdZ) * (180 / Math.PI);
+  const inYawDeg = Math.atan2(inX, -inZ) * (180 / Math.PI);
+  const diffDeg = wrapDeg(inYawDeg - fwdYawDeg);
+
+  // Near-180 deg directly-outward case: pick a deterministic right turn
+  // so the broom arcs cleanly instead of oscillating.
+  const sign = Math.abs(diffDeg) > 179 ? 1 : (diffDeg >= 0 ? 1 : -1);
+
+  return sign * BOUNDARY_MAX_TURN_DEG_PER_SEC * excess * headingFactor;
+}
+
+// Gentle inward return velocity (m/s) when hovering or moving very
+// slowly outside the soft ellipse so the player never gets stuck out
+// of bounds. Writes into `out` (zero allocation) and returns it.
+export function boundaryInwardDrift(
+  pos: Vec3Like,
+  speedMps: number,
+  softRadii: { x: number; z: number } | null,
+  out: Vec3Like,
+): Vec3Like {
+  out.x = 0;
+  out.y = 0;
+  out.z = 0;
+  const rx = (softRadii && softRadii.x) || FLIGHT_SOFT_RADII.x;
+  const rz = (softRadii && softRadii.z) || FLIGHT_SOFT_RADII.z;
+  const e = (pos.x * pos.x) / (rx * rx) + (pos.z * pos.z) / (rz * rz);
+  if (!(e > 1)) return out;
+  const spd = Math.max(0, isFinite(speedMps) ? speedMps : 0);
+  if (spd >= 3) return out;
+  const posLen = Math.hypot(pos.x, pos.z);
+  if (posLen < 1e-6) return out;
+
+  const s = Math.sqrt(e);
+  const excess = smoothstep01((s - 1) / BOUNDARY_EXCESS_SPAN);
+  const ramp = smoothstep01((s - 1) / 0.03);
+  const lowSpeedFactor = 1 - smoothstep01((spd - 1) / 2);
+  const driftSpeed = (1.5 + 3.0 * excess) * ramp * lowSpeedFactor;
+
+  out.x = (-pos.x / posLen) * driftSpeed;
+  out.z = (-pos.z / posLen) * driftSpeed;
+  return out;
+}
+
+// Smoothly dampens upward vertical velocity in the top CEILING_EASE_BAND_M
+// metres below maxY so climbing near the ceiling levels off gently instead
+// of hitting a hard stop.
+export function applyCeilingEase(
+  posY: number,
+  vel: Vec3Like,
+  maxY: number = FLIGHT_BOUNDS.maxY,
+  bandM: number = CEILING_EASE_BAND_M,
+): void {
+  const softStart = maxY - bandM;
+  if (posY <= softStart) return;
+  const ease = smoothstep01((posY - softStart) / Math.max(1e-6, bandM));
+  if (vel.y > 0) {
+    vel.y *= 1 - ease;
+  }
+  if (posY > maxY) {
+    const down = -Math.min(4, (posY - maxY) * 2);
+    if (vel.y > down) vel.y = down;
+  }
+}
+
+// Dynamic floor height: enforces at least `minY` (0 on the pitch) and
+// clears sculpted Highlands hills outside the stadium bowl (r > 84 m)
+// by TERRAIN_CLEARANCE_M metres, blending smoothly across the stadium
+// apron (84..96 m) so standing on the pitch at y = 0 is never popped up.
+export function flightFloorY(
+  x: number,
+  z: number,
+  terrainY: number,
+  minY: number = FLIGHT_BOUNDS.minY,
+): number {
+  const r = Math.hypot(x, z);
+  const blend = smoothstep01((r - 84) / 12);
+  return Math.max(minY, terrainY + TERRAIN_CLEARANCE_M * blend);
 }

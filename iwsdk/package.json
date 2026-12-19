@@ -13,7 +13,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "perf": "node scripts/perf.mjs",
-    "test": "node --experimental-strip-types test/quidditch-test.mjs && node --experimental-strip-types test/bludger-test.mjs && node --experimental-strip-types test/broom-control-test.mjs"
+    "test": "node --experimental-strip-types test/quidditch-test.mjs && node --experimental-strip-types test/bludger-test.mjs && node --experimental-strip-types test/broom-control-test.mjs && node --experimental-strip-types test/flight-bounds-test.mjs"
   },
   "dependencies": {
     "@iwsdk/core": "1.2.0",

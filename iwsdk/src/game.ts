@@ -58,6 +58,13 @@ import {
   stepDesktopThrottle,
   wrapDeg,
   PITCH_RADII,
+  FLIGHT_SOFT_RADII,
+  FLIGHT_HARD_RADII,
+  FLIGHT_BOUNDS,
+  boundaryTurnRateDeg,
+  boundaryInwardDrift,
+  applyCeilingEase,
+  flightFloorY,
 } from './flight.js';
 import type { Vec3Like } from './flight.js';
 import {
@@ -102,6 +109,7 @@ import {
 import type { SnitchState } from './snitch-ai.js';
 import { buildPitch, hoopPass, SUN_DIR } from './pitch.js';
 import type { PitchVisual } from './pitch.js';
+import { terrainHeight } from './terrain.js';
 import { EXCITEMENT_DECAY_SEC } from './crowd.js';
 import { buildAtmosphere } from './atmosphere.js';
 import type { AtmosphereVisual } from './atmosphere.js';
@@ -125,7 +133,7 @@ import { GameState } from './game-component.js';
 const SIDES = ['left', 'right'] as const;
 type Side = (typeof SIDES)[number];
 const BEST_KEY = 'quidditch-best-sec';
-const RIG_BOUNDS = { minY: 0, maxY: 26 };
+const RIG_BOUNDS = { minY: FLIGHT_BOUNDS.minY, maxY: FLIGHT_BOUNDS.maxY };
 
 function makeVignetteTexture(): CanvasTexture {
   const canvas = document.createElement('canvas');
@@ -292,6 +300,8 @@ export class QuidditchSystem extends createSystem({}) {
   private plainPos: Vec3Like = { x: 0, y: 0, z: 0 };
   private plainVel: Vec3Like = { x: 0, y: 0, z: 0 };
   private plainFwd: Vec3Like = { x: 0, y: 0, z: -1 };
+  private plainDrift: Vec3Like = { x: 0, y: 0, z: 0 };
+  private scratchBounds = { minY: FLIGHT_BOUNDS.minY, maxY: FLIGHT_BOUNDS.maxY };
   private plainHead: Vec3Like = { x: 0, y: 1.6, z: 0 };
   private plainCamFwd: Vec3Like = { x: 0, y: 0, z: -1 };
   private plainCamUp: Vec3Like = { x: 0, y: 1, z: 0 };
@@ -1378,7 +1388,11 @@ export class QuidditchSystem extends createSystem({}) {
       }
       this.cameraRef.getWorldPosition(this.tmpA);
       this.rig.worldToLocal(this.tmpA);
-      let deltaYaw = inGameYawDeltaRad(this.turnSmooth, dt);
+      // Smooth progressive turn-back yaw when flying past the outer soft ellipse.
+      const boundaryTurnDeg = boundaryTurnRateDeg(
+        this.rig.position, this.plainFwd, FLIGHT_SOFT_RADII,
+      );
+      let deltaYaw = inGameYawDeltaRad(this.turnSmooth + boundaryTurnDeg, dt);
       // Hit wobble: yaw oscillation only — the horizon never rolls.
       if (this.wobbleTimer > 0) {
         this.wobbleTimer -= dt;
@@ -1394,6 +1408,17 @@ export class QuidditchSystem extends createSystem({}) {
         this.rig.rotation.y = newYaw;
         this.rig.position.x = this.tmpPivot.x;
         this.rig.position.z = this.tmpPivot.z;
+        // Refresh horizontal forward from the updated rig yaw before
+        // computing velocity so the broom arcs smoothly along the curve.
+        this.plainFwd.x = -Math.sin(newYaw);
+        this.plainFwd.z = -Math.cos(newYaw);
+        this.plainFwd.y = 0;
+        if (presenting) {
+          yawRightToForward(
+            flightHeadingDeg(yawRightFromDir(this.plainFwd), this.broomSession.bodyYawDeg),
+            this.plainFwd,
+          );
+        }
       }
       // XR pitch is grab-relative ΔY + controller tilt (already
       // mapped, no second deadzone, fast hover dive). Desktop
@@ -1407,10 +1432,21 @@ export class QuidditchSystem extends createSystem({}) {
       } else {
         flightVelocity(this.plainFwd, pitchInput, this.speedSmooth, this.plainVel);
       }
-      this.plainPos.x = this.rig.position.x + this.plainVel.x * dt + this.knockVel.x * dt;
-      this.plainPos.y = this.rig.position.y + this.plainVel.y * dt + this.knockVel.y * dt;
-      this.plainPos.z = this.rig.position.z + this.plainVel.z * dt + this.knockVel.z * dt;
-      applySoftBounds(this.plainPos, this.plainVel, null, RIG_BOUNDS);
+      applyCeilingEase(this.rig.position.y, this.plainVel, RIG_BOUNDS.maxY);
+      boundaryInwardDrift(
+        this.rig.position, this.speedSmooth, FLIGHT_SOFT_RADII, this.plainDrift,
+      );
+      this.plainPos.x = this.rig.position.x + (this.plainVel.x + this.plainDrift.x + this.knockVel.x) * dt;
+      this.plainPos.y = this.rig.position.y + (this.plainVel.y + this.knockVel.y) * dt;
+      this.plainPos.z = this.rig.position.z + (this.plainVel.z + this.plainDrift.z + this.knockVel.z) * dt;
+      this.scratchBounds.minY = flightFloorY(
+        this.plainPos.x,
+        this.plainPos.z,
+        terrainHeight(this.plainPos.x, this.plainPos.z),
+        RIG_BOUNDS.minY,
+      );
+      this.scratchBounds.maxY = RIG_BOUNDS.maxY;
+      applySoftBounds(this.plainPos, this.plainVel, FLIGHT_HARD_RADII, this.scratchBounds);
       this.rig.position.set(this.plainPos.x, this.plainPos.y, this.plainPos.z);
       // Knockback decays exponentially (no per-frame allocation).
       const knockDecay = Math.exp(-3.2 * dt);
@@ -1444,7 +1480,8 @@ export class QuidditchSystem extends createSystem({}) {
       }
       const ex = this.plainHead.x / PITCH_RADII.x;
       const ez = this.plainHead.z / PITCH_RADII.z;
-      const nearBowl = ex * ex + ez * ez > 0.62;
+      const e2 = ex * ex + ez * ez;
+      const nearBowl = e2 > 0.62 && e2 < 1.25;
       const lowDive = this.plainHead.y < 7.5 && this.plainVel.y < -2.4 && this.speedSmooth > 8.5;
       if (nearBowl && lowDive && this.standDiveCool <= 0) {
         this.excitement = Math.min(1, this.excitement + 0.4);
