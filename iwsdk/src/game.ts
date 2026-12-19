@@ -79,6 +79,15 @@ import {
 } from './mobile-flight.js';
 import type { MobileFlightState, MobileFlightStepInput } from './mobile-flight.js';
 import {
+  createVrFlightState,
+  resetVrFlight,
+  stepVrFlight,
+  vrFlightForward,
+  extractUprightYawRad,
+  quatRotateVec,
+} from './vr-flight.js';
+import type { VrFlightState, VrFlightStepInput } from './vr-flight.js';
+import {
   BROOM_CONTROL_CONFIG,
   computePivot,
   gripPointFromHands,
@@ -91,11 +100,9 @@ import {
   resetBroomSession,
   stepBroomSession,
   yawRightToForward,
-  flightHeadingDeg,
   yawRigAroundHead,
   inGameYawDeltaRad,
   broomTipLookAt,
-  broomFlightVelocity,
   createOneEuro3,
   resetOneEuro3,
   stepGripLocalHold,
@@ -251,6 +258,26 @@ export class QuidditchSystem extends createSystem({}) {
     speedScale: 1,
     maxSpeed: MAX_SPEED,
   };
+
+  // VR 3D quaternion arcing flight state (WebXR presenting mode).
+  private vrFlight: VrFlightState = createVrFlightState();
+  private vrStepInput: VrFlightStepInput = {
+    dt: 0,
+    gripping: false,
+    speedMps: 0,
+    pitchInputDeg: 0,
+    pitchSaturateDeg: BROOM_CONTROL_CONFIG.pitchSaturateDeg,
+    turnRateDeg: 0,
+    boundaryTurnDeg: 0,
+    wobbleYawDeg: 0,
+    bodyYawDeg: 0,
+    rigPos: { x: 0, y: 0, z: 0 },
+    headLocal: { x: 0, y: 1.6, z: 0 },
+    floorY: 0,
+    maxY: RIG_BOUNDS.maxY,
+  };
+  private tmpRigQuat = new Quaternion();
+  private tmpHeadWorldOffset: Vec3Like = { x: 0, y: 1.6, z: 0 };
 
   // Flight/game state (source main.js equivalents).
   private simTime = 0;
@@ -1071,20 +1098,24 @@ export class QuidditchSystem extends createSystem({}) {
     return pad?.getButtonValue(InputComponent.Trigger) ?? 0;
   }
 
-  // Grip-space −Z elevation of the active controller(s), in
-  // degrees (positive = nose up). Tracked hands have no stable
-  // pointing axis and return null so pitch stays on ΔY. Two
-  // squeezed controllers average. Writes tmpQuat / tmpDir.
+  // Grip-space −Z elevation of the active controller(s) in rig-local
+  // space, in degrees (positive = nose up). Measured relative to the
+  // rig (not world) so pitching the XR rig in 3D never feeds back
+  // into controller pitch. Tracked hands have no stable pointing
+  // axis and return null so pitch stays on ΔY. Two squeezed
+  // controllers average. Writes tmpRigQuat / tmpQuat / tmpDir.
   private sampleControllerPitchDeg(
     leftUse: boolean, rightUse: boolean, handModeNow: boolean[],
   ): number | null {
     let sum = 0;
     let n = 0;
+    this.rig.getWorldQuaternion(this.tmpRigQuat).invert();
     for (let i = 0; i < 2; i++) {
       const use = i === 0 ? leftUse : rightUse;
       if (!use || handModeNow[i]) continue;
       const grip = this.rig.gripSpaces[this.side(i)];
       grip.getWorldQuaternion(this.tmpQuat);
+      this.tmpQuat.premultiply(this.tmpRigQuat);
       this.tmpDir.set(0, 0, -1).applyQuaternion(this.tmpQuat);
       sum += elevationDeg(this.tmpDir);
       n++;
@@ -1351,8 +1382,8 @@ export class QuidditchSystem extends createSystem({}) {
       this.gripLost.v = 0;
       this.handSampleOk = [false, false];
       this.broomDirSmooth.set(0, 0, -1);
-      // Cleanly reset mobile touch-flight state and camera orientation so VR
-      // comfort rules (rig only yaws & translates) are never affected.
+      // Cleanly reset mobile touch-flight state and camera orientation,
+      // and initialize VR 3D quaternion flight from the current rig yaw.
       if (this.mobileActive || this.mobileTouchId !== null) {
         this.mobileActive = false;
         this.mobileTouchId = null;
@@ -1360,6 +1391,13 @@ export class QuidditchSystem extends createSystem({}) {
         this.cameraRef.quaternion.identity();
         this.cameraRef.rotation.set(0, 0, 0);
       }
+      resetVrFlight(this.vrFlight, this.rig.rotation.y);
+      this.rig.quaternion.set(
+        this.vrFlight.quat.x,
+        this.vrFlight.quat.y,
+        this.vrFlight.quat.z,
+        this.vrFlight.quat.w,
+      );
       this.hideMobileOverlay();
     } else if (!presenting && this.wasPresenting) {
       this.audio.stopBuzz();
@@ -1378,16 +1416,23 @@ export class QuidditchSystem extends createSystem({}) {
       this.handSampleOk = [false, false];
       for (const d of this.debouncers) d.reset();
       this.stableGesture = ['unknown', 'unknown'];
+      // Return rig to level upright yaw when leaving XR so desktop resumes flat.
+      const exitYaw = extractUprightYawRad(this.vrFlight.quat);
+      this.rig.quaternion.identity();
+      this.rig.rotation.set(0, exitYaw, 0);
+      resetVrFlight(this.vrFlight, exitYaw);
     }
     this.wasPresenting = presenting;
 
-    // Rig-only forward this frame, from origin yaw. Rebuilt every
-    // update so last frame's composed (rig+body) heading cannot
-    // accumulate into this.plainFwd.
-    const yaw = this.rig.rotation.y;
-    this.plainFwd.x = -Math.sin(yaw);
-    this.plainFwd.z = -Math.cos(yaw);
-    this.plainFwd.y = 0;
+    // Current forward vector this frame.
+    if (presenting) {
+      vrFlightForward(this.vrFlight.quat, this.broomSession.bodyYawDeg, this.plainFwd);
+    } else {
+      const yaw = this.rig.rotation.y;
+      this.plainFwd.x = -Math.sin(yaw);
+      this.plainFwd.z = -Math.cos(yaw);
+      this.plainFwd.y = 0;
+    }
 
     let targetSpeed = 0;
     let targetTurn = 0;
@@ -1471,20 +1516,17 @@ export class QuidditchSystem extends createSystem({}) {
       // when both hands hold — see gripPointFromHands).
       this.steeringHand = !anyGrab ? -1 : masked.left ? 0 : 1;
 
-      // Body yaw is stored *relative to the rig* (headset yaw minus
-      // origin yaw). Pivot/grip/placement are rig-local. Passing
-      // world head/flight yaw here would double the origin's
-      // rotation. While grabbing, body yaw snaps to this headset
-      // yaw so a physical turn in the room cannot invert steering.
-      this.cameraRef.getWorldDirection(this.tmpB);
-      const flightYawDeg = yawRightFromDir(this.plainFwd);
+      // Body yaw is stored *relative to the rig* (headset forward in
+      // rig-local space). Measuring in rig-local space (not world)
+      // avoids gimbal jumps when looping 90°/180° and ensures pitching
+      // the rig never feeds back into the broom control frame.
+      this.rig.getWorldQuaternion(this.tmpRigQuat).invert();
+      this.cameraRef.getWorldQuaternion(this.tmpQuat).premultiply(this.tmpRigQuat);
+      this.tmpB.set(0, 0, -1).applyQuaternion(this.tmpQuat);
       const horiz = Math.hypot(this.tmpB.x, this.tmpB.z);
-      // Straight-up looks make atan2(x, -z) jump; keep the last
-      // headset yaw so the control frame does not invert.
-      const headYawWorld = horiz > 0.15
+      const headYawLocal = horiz > 0.15
         ? yawRightFromDir(this.tmpB)
-        : wrapDeg(flightYawDeg + this.broomSession.bodyYawDeg);
-      const headYawLocal = wrapDeg(headYawWorld - flightYawDeg);
+        : this.broomSession.bodyYawDeg;
       const gripWorld = gripPointFromHands(
         this.sourcePos[0]!, this.sourcePos[1]!,
         leftUse, rightUse,
@@ -1642,25 +1684,74 @@ export class QuidditchSystem extends createSystem({}) {
       this.cameraRef.quaternion.set(rq.x, rq.y, rq.z, rq.w);
       const knockDecay = Math.exp(-3.2 * dt);
       this.knockVel.multiplyScalar(knockDecay);
-    } else if (!this.viewMode) {
-      // Bludger hit: brief slowdown (never a stop, never death).
+    } else if (!this.viewMode && presenting) {
+      // VR 3D quaternion arcing flight (matches mobile-flight.ts vertical arcs & 360° loops).
       if (this.slowTimer > 0) targetSpeed *= 0.45;
       this.speedSmooth = Math.max(0, smooth(this.speedSmooth, targetSpeed, dt, SPEED_SMOOTHNESS));
       this.turnSmooth = smooth(this.turnSmooth, targetTurn, dt, TURN_SMOOTHNESS);
-      // Fly along the headset-tied heading (rig yaw + body yaw), not
-      // a stale origin -Z. A user who has physically turned around
-      // therefore flies the way they face. Re-read origin yaw here
-      // (do not compose from a possibly already-written plainFwd).
-      if (presenting) {
-        const ry = this.rig.rotation.y;
-        this.plainFwd.x = -Math.sin(ry);
-        this.plainFwd.z = -Math.cos(ry);
-        this.plainFwd.y = 0;
-        yawRightToForward(
-          flightHeadingDeg(yawRightFromDir(this.plainFwd), this.broomSession.bodyYawDeg),
-          this.plainFwd,
-        );
+      vrFlightForward(this.vrFlight.quat, this.broomSession.bodyYawDeg, this.plainFwd);
+      this.cameraRef.getWorldPosition(this.tmpA);
+      this.rig.worldToLocal(this.tmpA);
+      const curFloorY = flightFloorY(
+        this.rig.position.x,
+        this.rig.position.z,
+        terrainHeight(this.rig.position.x, this.rig.position.z),
+        RIG_BOUNDS.minY,
+      );
+      const boundaryTurnDeg = boundaryTurnRateDeg(
+        this.rig.position, this.plainFwd, FLIGHT_SOFT_RADII,
+      );
+      let wobbleYawDeg = 0;
+      if (this.wobbleTimer > 0) {
+        this.wobbleTimer -= dt;
+        wobbleYawDeg = Math.sin(this.simTime * 9) * 32 * Math.max(0, this.wobbleTimer / 0.9);
       }
+      const vi = this.vrStepInput;
+      vi.dt = dt;
+      vi.gripping = this.held;
+      vi.speedMps = this.speedSmooth;
+      vi.pitchInputDeg = pitchInput;
+      vi.pitchSaturateDeg = BROOM_CONTROL_CONFIG.pitchSaturateDeg;
+      vi.turnRateDeg = this.turnSmooth;
+      vi.boundaryTurnDeg = boundaryTurnDeg;
+      vi.wobbleYawDeg = wobbleYawDeg;
+      vi.bodyYawDeg = this.broomSession.bodyYawDeg;
+      vi.rigPos.x = this.rig.position.x;
+      vi.rigPos.y = this.rig.position.y;
+      vi.rigPos.z = this.rig.position.z;
+      vi.headLocal.x = this.tmpA.x;
+      vi.headLocal.y = this.tmpA.y;
+      vi.headLocal.z = this.tmpA.z;
+      vi.floorY = curFloorY;
+      vi.maxY = RIG_BOUNDS.maxY;
+      stepVrFlight(this.vrFlight, vi, this.tmpPivot, this.plainVel, this.plainFwd);
+      applyCeilingEase(this.tmpPivot.y, this.plainVel, RIG_BOUNDS.maxY);
+      boundaryInwardDrift(
+        this.tmpPivot, this.speedSmooth, FLIGHT_SOFT_RADII, this.plainDrift,
+      );
+      this.plainPos.x = this.tmpPivot.x + (this.plainVel.x + this.plainDrift.x + this.knockVel.x) * dt;
+      this.plainPos.y = this.tmpPivot.y + (this.plainVel.y + this.knockVel.y) * dt;
+      this.plainPos.z = this.tmpPivot.z + (this.plainVel.z + this.plainDrift.z + this.knockVel.z) * dt;
+      const floorAtNext = flightFloorY(
+        this.plainPos.x,
+        this.plainPos.z,
+        terrainHeight(this.plainPos.x, this.plainPos.z),
+        RIG_BOUNDS.minY,
+      );
+      quatRotateVec(this.vrFlight.quat, this.tmpA, this.tmpHeadWorldOffset);
+      this.scratchBounds.minY = Math.max(floorAtNext, floorAtNext + 0.35 - this.tmpHeadWorldOffset.y);
+      this.scratchBounds.maxY = RIG_BOUNDS.maxY;
+      applySoftBounds(this.plainPos, this.plainVel, FLIGHT_HARD_RADII, this.scratchBounds);
+      this.rig.position.set(this.plainPos.x, this.plainPos.y, this.plainPos.z);
+      const rq = this.vrFlight.quat;
+      this.rig.quaternion.set(rq.x, rq.y, rq.z, rq.w);
+      const knockDecay = Math.exp(-3.2 * dt);
+      this.knockVel.multiplyScalar(knockDecay);
+    } else if (!this.viewMode) {
+      // Desktop mouse+WASD flight (unchanged).
+      if (this.slowTimer > 0) targetSpeed *= 0.45;
+      this.speedSmooth = Math.max(0, smooth(this.speedSmooth, targetSpeed, dt, SPEED_SMOOTHNESS));
+      this.turnSmooth = smooth(this.turnSmooth, targetTurn, dt, TURN_SMOOTHNESS);
       this.cameraRef.getWorldPosition(this.tmpA);
       this.rig.worldToLocal(this.tmpA);
       // Smooth progressive turn-back yaw when flying past the outer soft ellipse.
@@ -1674,8 +1765,6 @@ export class QuidditchSystem extends createSystem({}) {
         const wob = Math.sin(this.simTime * 9) * 0.55 * Math.max(0, this.wobbleTimer / 0.9);
         deltaYaw += wob * dt;
       }
-      // Rotate around the head XZ, not the tracking origin: walking
-      // 1 m in the room then turning used to swing the player in an arc.
       if (deltaYaw !== 0) {
         const newYaw = yawRigAroundHead(
           this.rig.position, this.rig.rotation.y, this.tmpA, deltaYaw, this.tmpPivot,
@@ -1683,30 +1772,11 @@ export class QuidditchSystem extends createSystem({}) {
         this.rig.rotation.y = newYaw;
         this.rig.position.x = this.tmpPivot.x;
         this.rig.position.z = this.tmpPivot.z;
-        // Refresh horizontal forward from the updated rig yaw before
-        // computing velocity so the broom arcs smoothly along the curve.
         this.plainFwd.x = -Math.sin(newYaw);
         this.plainFwd.z = -Math.cos(newYaw);
         this.plainFwd.y = 0;
-        if (presenting) {
-          yawRightToForward(
-            flightHeadingDeg(yawRightFromDir(this.plainFwd), this.broomSession.bodyYawDeg),
-            this.plainFwd,
-          );
-        }
       }
-      // XR pitch is grab-relative ΔY + controller tilt (already
-      // mapped, no second deadzone, fast hover dive). Desktop
-      // mouse/keys still use flight.ts climbRate so WASD/arrow
-      // pitch is unchanged.
-      if (presenting) {
-        broomFlightVelocity(
-          this.plainFwd, pitchInput, this.speedSmooth,
-          BROOM_CONTROL_CONFIG, this.plainVel,
-        );
-      } else {
-        flightVelocity(this.plainFwd, pitchInput, this.speedSmooth, this.plainVel);
-      }
+      flightVelocity(this.plainFwd, pitchInput, this.speedSmooth, this.plainVel);
       applyCeilingEase(this.rig.position.y, this.plainVel, RIG_BOUNDS.maxY);
       boundaryInwardDrift(
         this.rig.position, this.speedSmooth, FLIGHT_SOFT_RADII, this.plainDrift,
