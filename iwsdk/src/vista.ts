@@ -18,8 +18,7 @@ export type VistaVisual = {
   terrain: TerrainVisual;
   cyclorama: Mesh;
   canopy: Mesh;
-  pines: InstancedMesh;
-  spruces: InstancedMesh;
+  trees: Mesh;
   update: (time: number) => void;
 };
 
@@ -117,7 +116,7 @@ function boughCone(
   // Hand-built apex fan (8 tris): ConeGeometry's torso emits a
   // degenerate duplicate tri per segment at the apex — at ~230
   // instanced trees that wasted ~18k tris in the Pass 4 perf run.
-  const SEG = 8;
+  const SEG = 5;
   const fanPos: number[] = [0, h / 2, 0];
   const fanUv: number[] = [0.5, 1];
   const fanIdx: number[] = [];
@@ -148,7 +147,7 @@ function boughCone(
 // from the trunk at a tier base (the skirt that breaks the cone stack).
 function sideBough(r: number, h: number, ang: number, y: number, hex: number): THREE.BufferGeometry {
   // Apex fan like boughCone: base ring at origin, apex at (0, h, 0).
-  const SEG = 8;
+  const SEG = 4;
   const fanPos: number[] = [0, h, 0];
   const fanUv: number[] = [0.5, 1];
   const fanIdx: number[] = [];
@@ -231,12 +230,15 @@ const TREE_TINTS: Record<'pine' | 'spruce', number[]> = {
 type TreeSpot = {
   x: number; z: number; s: number; yaw: number; tint: number;
   lean: number; leanDir: number;
+  slimX?: number; slimY?: number;
 };
 
 function plantTrees(
   geo: THREE.BufferGeometry,
-  mat: THREE.MeshStandardMaterial,
+  mat: THREE.MeshLambertMaterial,
   spots: TreeSpot[],
+  slimX = 1,
+  slimY = 1,
 ): InstancedMesh {
   const mesh = new THREE.InstancedMesh(geo, mat, Math.max(1, spots.length));
   const m = new THREE.Matrix4();
@@ -257,7 +259,7 @@ function plantTrees(
     axis.set(Math.cos(sp.leanDir), 0, Math.sin(sp.leanDir));
     qLean.setFromAxisAngle(axis, sp.lean);
     q.copy(qYaw).multiply(qLean);
-    s.set(sp.s, sp.s * (0.92 + (sp.tint % 7) * 0.02), sp.s);
+    s.set(sp.s * (sp.slimX ?? slimX), sp.s * (0.92 + (sp.tint % 7) * 0.02) * (sp.slimY ?? slimY), sp.s * (sp.slimX ?? slimX));
     m.compose(p, q, s);
     mesh.setMatrixAt(i, m);
     mesh.setColorAt(i, c.setHex(sp.tint));
@@ -417,7 +419,7 @@ function moundFrontSpots(kind: 'pine' | 'spruce'): TreeSpot[] {
 // Feathered alpha bottoms, depthWrite false, ZERO alphaTest — the
 // terrain silhouette and scene fog finish the blend.
 function buildCyclorama(scene: Scene): Mesh {
-  const SEG = 96;
+  const SEG = 72;
   const ring = (radius: number, height: number, cy: number, v0: number, v1: number) => {
     const g = new THREE.CylinderGeometry(radius, radius, height, SEG, 1, true);
     g.translate(0, cy, 0);
@@ -467,8 +469,8 @@ function buildCyclorama(scene: Scene): Mesh {
 // tile the procedural conifer-canopy texture every ~26 m; vertex
 // colours bake vertical AO (dark shadowed skirt → sunlit crest).
 function buildCanopyMounds(scene: Scene): Mesh {
-  const SECTORS = 18;
-  const RINGS = 8;
+  const SECTORS = 12;
+  const RINGS = 6;
   const positions: number[] = [];
   const uvs: number[] = [];
   const colors: number[] = [];
@@ -524,14 +526,12 @@ function buildCanopyMounds(scene: Scene): Mesh {
   geo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(colors), 3));
   geo.setIndex(indices);
   geo.computeVertexNormals();
-  const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({
+  const canopyMat = new THREE.MeshLambertMaterial({
     map: canopyTexture(),
-    color: 0xffffff,
-    roughness: 0.96,
-    metalness: 0,
     vertexColors: true,
-    envMapIntensity: 0.1,
-  }));
+  });
+  canopyMat.color = new THREE.Color(1.08, 1.08, 1.08);
+  const mesh = new THREE.Mesh(geo, canopyMat);
   mesh.castShadow = false;
   mesh.receiveShadow = false;
   mesh.frustumCulled = false;
@@ -544,27 +544,54 @@ export function buildVista(scene: Scene, sunDir: THREE.Vector3): VistaVisual {
   const terrain = buildTerrain(scene, sunDir);
   const cyclorama = buildCyclorama(scene);
   const canopy = buildCanopyMounds(scene);
-  const treeMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    roughness: 0.95,
-    metalness: 0,
-    vertexColors: true,
-    envMapIntensity: 0.1,
-  });
-  const pines = plantTrees(makePineGeo(), treeMat, [
+  const treeMat = new THREE.MeshLambertMaterial({ vertexColors: true });
+  treeMat.color = new THREE.Color(1.08, 1.08, 1.08);
+  // Pass 5: ONE instanced draw for all conifers. Spruce spots reuse
+  // the pine geometry slimmed/tallened per-instance (at 80 m+ the
+  // pine/spruce distinction is silhouette-subtle; density is kept).
+  const pineSpots: TreeSpot[] = [
     ...treeSpots('pine'), ...shoreSpots('pine'), ...roadSpots('pine'), ...moundFrontSpots('pine'),
-  ]);
-  const spruces = plantTrees(makeSpruceGeo(), treeMat, [
+  ];
+  const spruceSpots: TreeSpot[] = [
     ...treeSpots('spruce'), ...shoreSpots('spruce'), ...roadSpots('spruce'), ...moundFrontSpots('spruce'),
-  ]);
-  scene.add(pines);
-  scene.add(spruces);
+  ].map((sp) => ({ ...sp, slimX: 0.72, slimY: 1.18 }));
+  const pineGeo = makePineGeo();
+  const trees = plantTrees(pineGeo, treeMat, [...pineSpots, ...spruceSpots]);
+  // Pass 5: bake every conifer instance into the canopy mesh (one
+  // draw, one Lambert program). Instance tints fold into vertex
+  // colours boosted x3 to offset the canopy map multiply.
+  const treeParts: THREE.BufferGeometry[] = [canopy.geometry as THREE.BufferGeometry];
+  const tmpM = new THREE.Matrix4();
+  const instCol = trees.instanceColor;
+  for (let i = 0; i < trees.count; i++) {
+    trees.getMatrixAt(i, tmpM);
+    const g = pineGeo.index ? pineGeo.toNonIndexed() : pineGeo.clone();
+    g.applyMatrix4(tmpM);
+    const ca = g.attributes.color as THREE.BufferAttribute;
+    const arr = ca.array as Float32Array;
+    const cr = (instCol ? instCol.getX(i) : 1) * 3;
+    const cg = (instCol ? instCol.getY(i) : 1) * 3;
+    const cb = (instCol ? instCol.getZ(i) : 1) * 3;
+    for (let v = 0; v < arr.length; v += 3) {
+      arr[v] = arr[v]! * cr;
+      arr[v + 1] = arr[v + 1]! * cg;
+      arr[v + 2] = arr[v + 2]! * cb;
+    }
+    treeParts.push(g);
+  }
+  const mergedTrees = new THREE.Mesh(mergeParts(treeParts), canopy.material as THREE.Material);
+  mergedTrees.castShadow = false;
+  mergedTrees.receiveShadow = false;
+  mergedTrees.frustumCulled = false;
+  mergedTrees.name = 'ForestCanopy';
+  scene.remove(canopy);
+  scene.remove(trees);
+  scene.add(mergedTrees);
   return {
     terrain,
     cyclorama,
-    canopy,
-    pines,
-    spruces,
+    canopy: mergedTrees,
+    trees: mergedTrees,
     update(time: number) {
       terrain.update(time);
     },

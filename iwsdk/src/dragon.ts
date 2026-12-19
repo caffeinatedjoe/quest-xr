@@ -202,19 +202,18 @@ function dragonGeometry(sunDir: THREE.Vector3): THREE.BufferGeometry {
   return geo;
 }
 
-function makeDragonMaterial(uTime: { value: number }): THREE.MeshStandardMaterial {
-  const mat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
+function makeDragonMaterial(uTime: { value: number }): THREE.MeshLambertMaterial {
+  const mat = new THREE.MeshLambertMaterial({
     // Pass 3: less metal (was reading near-black), warmer env lift
     // and a faint sunset emissive so the silhouette stays dramatic
     // but never a pure black cutout against the sky.
-    roughness: 0.62,
-    metalness: 0.22,
+    // Pass 5: Lambert (was Standard); 1.15x + emissive keep the
+    // backlit silhouette readable at range.
     vertexColors: true,
-    envMapIntensity: 0.85,
     emissive: 0x2e1a08,
     emissiveIntensity: 0.5,
   });
+  mat.color = new THREE.Color(1.15, 1.15, 1.15);
   mat.onBeforeCompile = (shader) => {
     shader.uniforms['uTime'] = uTime;
     shader.vertexShader = shader.vertexShader
@@ -288,41 +287,35 @@ export function dragonOrbit(
 // Periodic flame puff: additive cone from the jaws, alpha fading
 // along its length in the fragment shader, envelope driven per-frame
 // in update() (one draw, no alphaTest, depthWrite off).
-function makeFlame(uTime: { value: number }): { mesh: Mesh; puff: { value: number } } {
-  const puff = { value: 0 };
-  const geo = new THREE.ConeGeometry(1.05, 7, 12, 3, true);
+function makeFlame(
+  flameMat: THREE.ShaderMaterial,
+  flamePuff: { value: number },
+): { mesh: THREE.InstancedMesh; puff: { value: number } } {
+  const geo = new THREE.ConeGeometry(1.05, 7, 10, 1, true);
   geo.rotateX(Math.PI / 2); // tip forward (+Z local, the nose dir)
-  const mat = new THREE.MeshBasicMaterial({
-    color: 0xff9a3c, transparent: true, opacity: 0.55,
-    blending: THREE.AdditiveBlending, depthWrite: false, fog: false,
-  });
-  mat.onBeforeCompile = (shader) => {
-    shader.uniforms['uTime'] = uTime;
-    shader.uniforms['uPuff'] = puff;
-    shader.vertexShader = shader.vertexShader
-      .replace('#include <common>', '#include <common>\nuniform float uTime;\nuniform float uPuff;\nvarying float vT;')
-      .replace('#include <begin_vertex>', '#include <begin_vertex>\n  vT = (position.z + 3.5) / 7.0;');
-    shader.fragmentShader = shader.fragmentShader
-      .replace('#include <common>', '#include <common>\nuniform float uTime;\nuniform float uPuff;\nvarying float vT;')
-      .replace('#include <color_fragment>', [
-        '#include <color_fragment>',
-        '{',
-        '  float tip = 1.0 - clamp(vT, 0.0, 1.0);',
-        '  float flick = 0.85 + 0.15 * sin(uTime * 31.0 + vT * 14.0);',
-        '  diffuseColor.a *= pow(tip, 1.4) * flick * uPuff;',
-        '}',
-      ].join('\n'));
-  };
-  mat.customProgramCacheKey = () => 'quest-dragon-flame-v1';
-  const mesh = new THREE.Mesh(geo, mat);
+  const n = (geo.attributes.position as THREE.BufferAttribute).count;
+  geo.setAttribute('aMode', new THREE.BufferAttribute(new Float32Array(n).fill(2), 1));
+  const colA = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) {
+    colA[i * 3] = 1.0;
+    colA[i * 3 + 1] = 0.60;
+    colA[i * 3 + 2] = 0.235;
+  }
+  geo.setAttribute('color', new THREE.BufferAttribute(colA, 3));
+  const mesh = new THREE.InstancedMesh(geo, flameMat, 1);
+  mesh.setMatrixAt(0, new THREE.Matrix4());
   mesh.position.set(0, 0.62, 9.2);
   mesh.renderOrder = 6;
   mesh.frustumCulled = false;
   mesh.visible = false;
-  return { mesh, puff };
+  return { mesh, puff: flamePuff };
 }
-
-export function buildDragon(scene: Scene, sunDir: THREE.Vector3): DragonVisual {
+export function buildDragon(
+  scene: Scene,
+  sunDir: THREE.Vector3,
+  flameMat: THREE.ShaderMaterial,
+  flamePuff: { value: number },
+): DragonVisual {
   const uTime = { value: 0 };
   const geo = dragonGeometry(sunDir);
   const mat = makeDragonMaterial(uTime);
@@ -333,7 +326,7 @@ export function buildDragon(scene: Scene, sunDir: THREE.Vector3): DragonVisual {
   const group = new THREE.Group();
   group.name = 'DragonOrbit';
   group.add(mesh);
-  const flame = makeFlame(uTime);
+  const flame = makeFlame(flameMat, flamePuff);
   group.add(flame.mesh);
   // Pass 2: larger dragon (1.35×) on a tighter spire-hugging orbit.
   group.scale.setScalar(1.35);
@@ -362,8 +355,9 @@ export function buildDragon(scene: Scene, sunDir: THREE.Vector3): DragonVisual {
     flame.puff.value = env;
     flame.mesh.visible = env > 0.02;
     if (flame.mesh.visible) {
-      const fs = 0.55 + 0.55 * env;
-      flame.mesh.scale.set(fs, fs, 0.4 + 0.75 * env);
+      // Radial width lives in the shared uPuff uniform (mode 2);
+      // mesh scale only stretches the cone length with the envelope.
+      flame.mesh.scale.set(1, 1, 0.4 + 0.75 * env);
     }
   }
   update(0);

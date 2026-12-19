@@ -191,7 +191,7 @@ export function viaductPiers(): { x: number; z: number }[] {
 // nobody can resolve them. 144 angular segments keep the near-field
 // arc spacing ≈4 m. ≈7.9k tris vs 14.1k for the old uniform 84×84
 // plane — and denser exactly where the eye lands.
-const TERRAIN_ANGULAR = 144;
+const TERRAIN_ANGULAR = 112;
 const TERRAIN_RADII = [
   30, 55, 78, 86, 93, 101, 110, 121, 133, 147, 163, 181, 201, 223, 247,
   273, 301, 331, 363, 397, 433, 471, 511, 553, 597, 643, 691, 741,
@@ -470,15 +470,15 @@ function mergeRocksIntoTerrain(geo: THREE.BufferGeometry): THREE.BufferGeometry 
   const e = new THREE.Euler();
   const s = new THREE.Vector3();
   const p = new THREE.Vector3();
-  for (let i = 0; i < 72; i++) {
+  for (let i = 0; i < 40; i++) {
     const az = hash01(i * 3.7 + 1) * Math.PI * 2;
     // First half hug the near embankments (r 100–190), rest scatter mid-range.
-    const rr = i < 36 ? 100 + hash01(i * 9.1 + 5) * 95 : 150 + hash01(i * 9.1 + 5) * 240;
+    const rr = i < 23 ? 100 + hash01(i * 9.1 + 5) * 95 : 150 + hash01(i * 9.1 + 5) * 240;
     const x = Math.cos(az) * rr;
     const z = Math.sin(az) * rr;
     if (Math.hypot(x - CASTLE_ANCHOR.x, z - CASTLE_ANCHOR.z) < 34) continue;
     if (Math.hypot((x - LOCH_CENTER.x) / 1.25, z - LOCH_CENTER.y) < 80) continue;
-    const sc = 0.8 + hash01(i * 5.3) * (i < 36 ? 2.0 : 2.8);
+    const sc = 0.8 + hash01(i * 5.3) * (i < 23 ? 2.0 : 2.8);
     e.set(hash01(i) * 3, hash01(i * 2) * 6.28, hash01(i * 3) * 3);
     q.setFromEuler(e);
     p.set(x, terrainHeight(x, z) + sc * 0.18, z);
@@ -549,7 +549,7 @@ function buildMist(scene: Scene): Mesh {
   const indices: number[] = [];
   let vOff = 0;
   for (const st of strips) {
-    const plane = new THREE.PlaneGeometry(st.w, st.d, 20, 11);
+    const plane = new THREE.PlaneGeometry(st.w, st.d, 14, 8);
     plane.rotateX(-Math.PI / 2);
     const pa = plane.attributes.position as THREE.BufferAttribute;
     for (let i = 0; i < pa.count; i++) {
@@ -596,16 +596,15 @@ export function buildTerrain(scene: Scene, sunDir: THREE.Vector3): TerrainVisual
   // Tiled grass detail normal so close-up ground has real texture
   // under the macro map (matte, low env: no shiny beige blowout).
   const detailNormal = pbrMaps('grass', 110, false, { albedo: false, roughness: false }).normalMap;
-  const mesh = new THREE.Mesh(merged, new THREE.MeshStandardMaterial({
+  const terrainMat = new THREE.MeshLambertMaterial({
     map: macroTex,
     normalMap: detailNormal,
     normalScale: new THREE.Vector2(0.55, 0.55),
-    color: 0xffffff,
-    roughness: 0.94,
-    metalness: 0,
     vertexColors: true,
-    envMapIntensity: 0.12,
-  }));
+  });
+  // Pass 5: Lambert (was Standard); 1.12x offsets the lost IBL term.
+  terrainMat.color = new THREE.Color(1.12, 1.12, 1.12);
+  const mesh = new THREE.Mesh(merged, terrainMat);
   mesh.castShadow = false;
   mesh.receiveShadow = false;
   mesh.frustumCulled = false;
@@ -632,6 +631,7 @@ export function buildTerrain(scene: Scene, sunDir: THREE.Vector3): TerrainVisual
   water.position.set(LOCH_CENTER.x, LOCH_WATER_Y, LOCH_CENTER.y);
   water.scale.set(1.25, 1, 1);
   water.castShadow = false;
+  water.renderOrder = 2;
   scene.add(water);
 
   const mist = buildMist(scene);

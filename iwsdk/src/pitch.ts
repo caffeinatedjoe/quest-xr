@@ -16,7 +16,8 @@ import type { Scene, Group, Mesh, InstancedMesh } from '@iwsdk/core';
 import { buildVista } from './vista.js';
 import { terrainHeight } from './terrain.js';
 import { HOUSES, houseIndexForPosition } from './houses.js';
-import { pbrMaps, assetUrl, houseAtlasTexture } from './textures.js';
+import { pbrMaps, assetUrl, houseAtlasTexture, initTextureLoader, skyTextureKtx2 } from './textures.js';
+import type { PbrMaps } from './textures.js';
 import type { VistaVisual } from './vista.js';
 import { buildCastle } from './castle.js';
 import type { CastleVisual } from './castle.js';
@@ -111,26 +112,41 @@ function makeEnvEquirectCanvas(): HTMLCanvasElement {
   return cv;
 }
 
-// Real CC0 HDRI (Poly Haven qwantani_sunset): background + PMREM env.
-// Rotated so the photo's sun glow (image az ~+40.7deg) sits toward
-// SUN_DIR (az ~-49.6deg): yaw = sunAz - imgAz = -1.578 rad. Falls
-// back silently to the canvas bake above if the file cannot load.
+// Real CC0 HDRI (Poly Haven qwantani_sunset) as a KTX2 sky sphere
+// (Pass 5). The equirect scene.background / fromEquirectangular
+// CubeUV conversion samples BC7-compressed textures as black in
+// the emulator, while ordinary map sampling (the sphere) renders
+// correctly — verified in perf. Sphere yaw +0.157 rad puts the
+// photo sun glow (image az ~+40.7deg in equirect convention) onto
+// SUN_DIR (az ~-49.6deg) for the sphere UV convention. Falls back
+// to the canvas bake if KTX2 fails; the canvas PMREM environment
+// (baked above) stays in either case.
 async function applyHdriSky(scene: Scene, renderer: THREE.WebGLRenderer): Promise<void> {
+  void renderer;
   try {
-    const tex = await new THREE.TextureLoader().loadAsync(assetUrl('assets/sky-golden-hour_2048x1024.webp'));
-    tex.mapping = THREE.EquirectangularReflectionMapping;
+    const tex = await skyTextureKtx2();
+    tex.mapping = THREE.UVMapping;
     tex.colorSpace = THREE.SRGBColorSpace;
     tex.anisotropy = 4;
-    const rot = new THREE.Euler(0, -1.578, 0);
-    scene.background = tex;
-    scene.backgroundRotation = rot;
-    const pmrem = new THREE.PMREMGenerator(renderer);
-    const rt = pmrem.fromEquirectangular(tex);
-    scene.environment = rt.texture;
-    scene.environmentRotation = rot;
-    scene.environmentIntensity = 0.85;
-    pmrem.dispose();
-  } catch { /* keep canvas-baked gradient env */ }
+    const skyMat = new THREE.MeshBasicMaterial({
+      map: tex,
+      side: THREE.BackSide,
+      fog: false,
+      depthWrite: false,
+    });
+    const skyGeo = new THREE.SphereGeometry(420, 20, 10);
+    const sky = new THREE.Mesh(skyGeo, skyMat);
+    sky.rotation.y = 0.157;
+    sky.renderOrder = -10;
+    sky.frustumCulled = false;
+    sky.name = 'HdriSky';
+    scene.add(sky);
+    freezeStaticTree(sky);
+    // Environment stays the canvas-baked PMREM from Pass 4: baking
+    // the photo via PMREM.fromScene recompiles every lit material
+    // under a second envmap height (+1 sky RT program) for a
+    // reflection difference the small metal parts don't show.
+  } catch { /* keep canvas-baked gradient env + solid background */ }
 }
 
 function bakeGoldenHourEnvironment(scene: Scene, renderer: THREE.WebGLRenderer): void {
@@ -361,51 +377,340 @@ function makeFlagGeometry(
   return geo;
 }
 
-function makeClothMaterial(map: THREE.Texture, waveAmp: number): THREE.MeshStandardMaterial {
+// Pass 5 shared collectors: stands + towers bake their static parts
+// into these lists; buildPitch merges them into single draws.
+type TrimEntry = { matrix: THREE.Matrix4; r: number; g: number; b: number; ao: boolean };
+type ClothEntry = { geo: THREE.BufferGeometry; matrix: THREE.Matrix4; house: number; amp: number };
+
+function lambertMaps(p: PbrMaps): { map?: THREE.Texture; normalMap?: THREE.Texture } {
+  const out: { map?: THREE.Texture; normalMap?: THREE.Texture } = {};
+  if (p.map) out.map = p.map;
+  if (p.normalMap) out.normalMap = p.normalMap;
+  return out;
+}
+
+function scaledColor(hex: number, scale: number): THREE.Color {
+  return new THREE.Color(hex).multiplyScalar(scale);
+}
+
+// Merge non-indexed parts (position/normal/uv/color; missing color
+// fills white). Parts are world-baked clones, never mutated after.
+function mergeGeometries(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
+  let total = 0;
+  const expanded: THREE.BufferGeometry[] = [];
+  for (const p of parts) {
+    const g = p.index ? p.toNonIndexed() : p;
+    expanded.push(g);
+    total += (g.attributes.position as THREE.BufferAttribute).count;
+  }
+  const pos = new Float32Array(total * 3);
+  const nor = new Float32Array(total * 3);
+  const uv = new Float32Array(total * 2);
+  const col = new Float32Array(total * 3);
+  let off = 0;
+  for (const g of expanded) {
+    const n = (g.attributes.position as THREE.BufferAttribute).count;
+    pos.set((g.attributes.position as THREE.BufferAttribute).array as Float32Array, off * 3);
+    const na = g.attributes.normal as THREE.BufferAttribute | undefined;
+    if (na) nor.set(na.array as Float32Array, off * 3);
+    const ua = g.attributes.uv as THREE.BufferAttribute | undefined;
+    if (ua) uv.set(ua.array as Float32Array, off * 2);
+    const ca = g.attributes.color as THREE.BufferAttribute | undefined;
+    if (ca) col.set(ca.array as Float32Array, off * 3);
+    else col.fill(1, off * 3, (off + n) * 3);
+    off += n;
+  }
+  const out = new THREE.BufferGeometry();
+  out.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  out.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+  out.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  out.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  return out;
+}
+
+function setConstantColor(geo: THREE.BufferGeometry, c: THREE.Color): void {
+  const n = (geo.attributes.position as THREE.BufferAttribute).count;
+  const col = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) {
+    col[i * 3] = c.r;
+    col[i * 3 + 1] = c.g;
+    col[i * 3 + 2] = c.b;
+  }
+  geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+}
+
+function multiplyColors(geo: THREE.BufferGeometry, c: THREE.Color): void {
+  const ca = geo.attributes.color as THREE.BufferAttribute | undefined;
+  if (!ca) {
+    setConstantColor(geo, c);
+    return;
+  }
+  const arr = ca.array as Float32Array;
+  for (let i = 0; i < arr.length; i += 3) {
+    arr[i] = arr[i]! * c.r;
+    arr[i + 1] = arr[i + 1]! * c.g;
+    arr[i + 2] = arr[i + 2]! * c.b;
+  }
+}
+
+function ratioColor(numHex: number, denHex: number): THREE.Color {
+  const a = new THREE.Color(numHex);
+  const b = new THREE.Color(denHex);
+  return new THREE.Color(
+    b.r > 1e-6 ? a.r / b.r : 1,
+    b.g > 1e-6 ? a.g / b.g : 1,
+    b.b > 1e-6 ? a.b / b.b : 1,
+  );
+}
+
+// One Lambert material for banners + drapes + pennants AND the
+// baked crowd (Pass 5): aMode selects cloth wave (1, per-vertex
+// aData/aDirW from the old per-material amps) or crowd sway (0,
+// per-vertex aCrowd = phase/localY/localX/ang baked from the
+// instanced crowd). Crowd fragments skip the atlas map sample.
+function makeClothMaterial(map: THREE.Texture, uExcitement: { value: number }): THREE.MeshLambertMaterial {
   const uTime = { value: 0 };
-  const uWaveAmp = { value: waveAmp };
   timeUniforms.push(uTime);
-  const mat = new THREE.MeshStandardMaterial({
+  const mat = new THREE.MeshLambertMaterial({
     map,
-    roughness: 0.88,
-    metalness: 0.04,
     side: THREE.DoubleSide,
     vertexColors: true,
-    envMapIntensity: 0.25,
   });
+  mat.color = new THREE.Color(1.12, 1.12, 1.12);
   mat.onBeforeCompile = (shader) => {
     shader.uniforms['uTime'] = uTime;
-    shader.uniforms['uWaveAmp'] = uWaveAmp;
+    shader.uniforms['uExcitement'] = uExcitement;
     shader.vertexShader = shader.vertexShader
       .replace(
         '#include <common>',
-        '#include <common>\nuniform float uTime;\nuniform float uWaveAmp;\nattribute float aHouse;',
+        '#include <common>\nuniform float uTime;\nuniform float uExcitement;\nattribute vec3 aData;\nattribute vec3 aDirW;\nattribute vec4 aCrowd;\nattribute float aMode;\nvarying float vClothMode;',
       )
-      // Heraldic atlas: per-instance house cell (2×2 grid, see
-      // houseAtlasTexture in textures.ts). Vertex AO still rides
-      // vColor; instanceColor is intentionally unused on cloth.
       .replace(
         '#include <uv_vertex>',
-        '#include <uv_vertex>\n#ifdef USE_MAP\n  vMapUv = vMapUv * 0.5 + vec2(mod(aHouse, 2.0) * 0.5, floor(aHouse * 0.5) * 0.5);\n#endif',
+        '#include <uv_vertex>\n#ifdef USE_MAP\n  if (aMode > 0.5) vMapUv = vMapUv * 0.5 + vec2(mod(aData.x, 2.0) * 0.5, floor(aData.x * 0.5) * 0.5);\n#endif',
       )
       .replace(
         '#include <begin_vertex>',
         [
           '#include <begin_vertex>',
-          '{',
-          '  float flap = 1.0 - uv.y;',
-          '  vec3 ipos = instanceMatrix[3].xyz;',
-          '  float phase = ipos.x * 0.11 + ipos.z * 0.07;',
-          '  float w1 = sin(uTime * 1.35 + phase + flap * 3.6 + uv.x * 1.7);',
-          '  float w2 = sin(uTime * 0.82 + phase * 1.37 + uv.x * 4.0);',
-          '  transformed.x += uWaveAmp * flap * (w1 * 0.85 + w2 * 0.35);',
-          '  transformed.z += uWaveAmp * flap * sin(uTime * 1.05 + phase + flap * 2.4) * 0.55;',
-          '}',
+          '  vClothMode = aMode;',
+          '  if (aMode > 0.5) {',
+          '    float flap = 1.0 - uv.y;',
+          '    float phase = position.x * 0.11 + position.z * 0.07;',
+          '    float w1 = sin(uTime * 1.35 + phase + flap * 3.6 + uv.x * 1.7);',
+          '    float w2 = sin(uTime * 0.82 + phase * 1.37 + uv.x * 4.0);',
+          '    transformed += aDirW * (aData.y * flap * (w1 * 0.85 + w2 * 0.35));',
+          '    transformed += objectNormal * (aData.z * flap * sin(uTime * 1.05 + phase + flap * 2.4) * 0.55);',
+          '  } else {',
+          '    float phase = aCrowd.x;',
+          '    float ly = aCrowd.y;',
+          '    float idle = sin(uTime * 1.18 + phase);',
+          '    float bob = sin(uTime * 2.15 + phase * 1.37);',
+          '    transformed.x += idle * 0.028 * ly;',
+          '    transformed.z += cos(uTime * 0.92 + phase) * 0.016 * ly;',
+          '    transformed.y += bob * 0.018;',
+          '    float wave = sin(uTime * 5.2 - aCrowd.w * 6.0 + phase);',
+          '    transformed.y += uExcitement * max(0.0, wave) * 0.22;',
+          '    if (ly > 0.52) {',
+          '      float arm = sin(uTime * 3.55 + phase * 1.7);',
+          '      transformed.y += arm * (0.022 + uExcitement * 0.10);',
+          '      transformed.x += arm * sign(aCrowd.z + 1e-4) * (0.012 + uExcitement * 0.07);',
+          '    }',
+          '  }',
+        ].join('\n'),
+      );
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying float vClothMode;')
+      .replace(
+        '#include <map_fragment>',
+        [
+          '#ifdef USE_MAP',
+          '  if (vClothMode > 0.5) {',
+          '    diffuseColor *= texture2D( map, vMapUv );',
+          '  }',
+          '#endif',
         ].join('\n'),
       );
   };
-  mat.customProgramCacheKey = () => 'quest-cloth-v2-' + String(waveAmp);
+  mat.customProgramCacheKey = () => 'quest-cloth-crowd-v1';
   return mat;
+}
+
+function bakeClothGeometry(entries: ClothEntry[]): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  const widthDir = new THREE.Vector3();
+  const normDir = new THREE.Vector3();
+  const m3 = new THREE.Matrix3();
+  for (const e of entries) {
+    const g = e.geo.index ? e.geo.toNonIndexed() : e.geo.clone();
+    m3.setFromMatrix4(e.matrix);
+    widthDir.set(1, 0, 0).applyMatrix3(m3);
+    const ampW = e.amp * widthDir.length();
+    widthDir.normalize();
+    normDir.set(0, 0, 1).applyMatrix3(m3);
+    const ampN = e.amp * normDir.length();
+    g.applyMatrix4(e.matrix);
+    const n = (g.attributes.position as THREE.BufferAttribute).count;
+    const data = new Float32Array(n * 3);
+    const dir = new Float32Array(n * 3);
+    for (let i = 0; i < n; i++) {
+      data[i * 3] = e.house;
+      data[i * 3 + 1] = ampW;
+      data[i * 3 + 2] = ampN;
+      dir[i * 3] = widthDir.x;
+      dir[i * 3 + 1] = widthDir.y;
+      dir[i * 3 + 2] = widthDir.z;
+    }
+    g.setAttribute('aData', new THREE.BufferAttribute(data, 3));
+    g.setAttribute('aDirW', new THREE.BufferAttribute(dir, 3));
+    g.setAttribute('aMode', new THREE.BufferAttribute(new Float32Array(n).fill(1), 1));
+    g.setAttribute('aCrowd', new THREE.BufferAttribute(new Float32Array(n * 4), 4));
+    parts.push(g);
+  }
+  let total = 0;
+  for (const p of parts) total += (p.attributes.position as THREE.BufferAttribute).count;
+  const pos = new Float32Array(total * 3);
+  const nor = new Float32Array(total * 3);
+  const uv = new Float32Array(total * 2);
+  const col = new Float32Array(total * 3);
+  const data = new Float32Array(total * 3);
+  const dir = new Float32Array(total * 3);
+  const mode = new Float32Array(total);
+  const crowdA = new Float32Array(total * 4);
+  let off = 0;
+  for (const g of parts) {
+    const n = (g.attributes.position as THREE.BufferAttribute).count;
+    pos.set((g.attributes.position as THREE.BufferAttribute).array as Float32Array, off * 3);
+    nor.set((g.attributes.normal as THREE.BufferAttribute).array as Float32Array, off * 3);
+    uv.set((g.attributes.uv as THREE.BufferAttribute).array as Float32Array, off * 2);
+    const ca = g.attributes.color as THREE.BufferAttribute | undefined;
+    if (ca) col.set(ca.array as Float32Array, off * 3);
+    else col.fill(1, off * 3, (off + n) * 3);
+    data.set((g.attributes.aData as THREE.BufferAttribute).array as Float32Array, off * 3);
+    dir.set((g.attributes.aDirW as THREE.BufferAttribute).array as Float32Array, off * 3);
+    mode.set((g.attributes.aMode as THREE.BufferAttribute).array as Float32Array, off);
+    crowdA.set((g.attributes.aCrowd as THREE.BufferAttribute).array as Float32Array, off * 4);
+    off += n;
+  }
+  const out = new THREE.BufferGeometry();
+  out.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  out.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+  out.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  out.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  out.setAttribute('aData', new THREE.BufferAttribute(data, 3));
+  out.setAttribute('aDirW', new THREE.BufferAttribute(dir, 3));
+  out.setAttribute('aMode', new THREE.BufferAttribute(mode, 1));
+  out.setAttribute('aCrowd', new THREE.BufferAttribute(crowdA, 4));
+  return out;
+}
+
+// Bake the instanced crowd into static parts for the cloth mesh:
+// instance matrices/colours fold into the buffer; per-vertex
+// aCrowd carries (phase, localY, localX, ang) for the sway shader.
+function bakeCrowdParts(crowdMesh: InstancedMesh, count: number): THREE.BufferGeometry[] {
+  const geo = crowdMesh.geometry as THREE.BufferGeometry;
+  const parts: THREE.BufferGeometry[] = [];
+  const m = new THREE.Matrix4();
+  const inst = crowdMesh.instanceColor;
+  for (let i = 0; i < count; i++) {
+    crowdMesh.getMatrixAt(i, m);
+    const g = geo.index ? geo.toNonIndexed() : geo.clone();
+    const pa = g.attributes.position as THREE.BufferAttribute;
+    const n = pa.count;
+    const crowdA = new Float32Array(n * 4);
+    const ox = m.elements[12]!;
+    const oz = m.elements[14]!;
+    const raw = Math.sin(ox * 12.9898 + oz * 78.233) * 43758.5453;
+    const phase = (raw - Math.floor(raw)) * 6.28318;
+    const ang = Math.atan2(oz, ox);
+    for (let v = 0; v < n; v++) {
+      crowdA[v * 4] = phase;
+      crowdA[v * 4 + 1] = pa.getY(v);
+      crowdA[v * 4 + 2] = pa.getX(v);
+      crowdA[v * 4 + 3] = ang;
+    }
+    if (inst) {
+      const ca = g.attributes.color as THREE.BufferAttribute;
+      const arr = ca.array as Float32Array;
+      const cr = inst.getX(i);
+      const cg = inst.getY(i);
+      const cb = inst.getZ(i);
+      for (let v = 0; v < arr.length; v += 3) {
+        arr[v] = arr[v]! * cr;
+        arr[v + 1] = arr[v + 1]! * cg;
+        arr[v + 2] = arr[v + 2]! * cb;
+      }
+    }
+    g.applyMatrix4(m);
+    g.setAttribute('aCrowd', new THREE.BufferAttribute(crowdA, 4));
+    parts.push(g);
+  }
+  return parts;
+}
+
+function mergeClothCrowd(clothGeo: THREE.BufferGeometry, crowdParts: THREE.BufferGeometry[]): THREE.BufferGeometry {
+  const all: THREE.BufferGeometry[] = [clothGeo, ...crowdParts];
+  let total = 0;
+  const flat: THREE.BufferGeometry[] = [];
+  for (const p of all) {
+    const g = p.index ? p.toNonIndexed() : p;
+    flat.push(g);
+    total += (g.attributes.position as THREE.BufferAttribute).count;
+  }
+  const pos = new Float32Array(total * 3);
+  const nor = new Float32Array(total * 3);
+  const uv = new Float32Array(total * 2);
+  const col = new Float32Array(total * 3);
+  const data = new Float32Array(total * 3);
+  const dir = new Float32Array(total * 3);
+  const modeA = new Float32Array(total);
+  const crowdA = new Float32Array(total * 4);
+  let off = 0;
+  for (const g of flat) {
+    const n = (g.attributes.position as THREE.BufferAttribute).count;
+    pos.set((g.attributes.position as THREE.BufferAttribute).array as Float32Array, off * 3);
+    const na = g.attributes.normal as THREE.BufferAttribute | undefined;
+    if (na) nor.set(na.array as Float32Array, off * 3);
+    const ua = g.attributes.uv as THREE.BufferAttribute | undefined;
+    if (ua) uv.set(ua.array as Float32Array, off * 2);
+    const ca = g.attributes.color as THREE.BufferAttribute | undefined;
+    if (ca) col.set(ca.array as Float32Array, off * 3);
+    else col.fill(1, off * 3, (off + n) * 3);
+    const da = g.attributes.aData as THREE.BufferAttribute | undefined;
+    if (da) data.set(da.array as Float32Array, off * 3);
+    const di = g.attributes.aDirW as THREE.BufferAttribute | undefined;
+    if (di) dir.set(di.array as Float32Array, off * 3);
+    const mo = g.attributes.aMode as THREE.BufferAttribute | undefined;
+    if (mo) modeA.set(mo.array as Float32Array, off);
+    const cr = g.attributes.aCrowd as THREE.BufferAttribute | undefined;
+    if (cr) crowdA.set(cr.array as Float32Array, off * 4);
+    off += n;
+  }
+  const out = new THREE.BufferGeometry();
+  out.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  out.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+  out.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  out.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  out.setAttribute('aData', new THREE.BufferAttribute(data, 3));
+  out.setAttribute('aDirW', new THREE.BufferAttribute(dir, 3));
+  out.setAttribute('aMode', new THREE.BufferAttribute(modeA, 1));
+  out.setAttribute('aCrowd', new THREE.BufferAttribute(crowdA, 4));
+  return out;
+}
+
+function bakeTrimGeometry(entries: TrimEntry[]): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  const base = new THREE.BoxGeometry(1, 1, 1);
+  for (const e of entries) {
+    const g = base.clone();
+    if (e.ao) bakeVertexAO(g, 'box');
+    const c = new THREE.Color(e.r, e.g, e.b);
+    if (e.ao) multiplyColors(g, c);
+    else setConstantColor(g, c);
+    g.applyMatrix4(e.matrix);
+    parts.push(g);
+  }
+  return mergeGeometries(parts);
 }
 
 function bakeVertexAO(geo: THREE.BufferGeometry, mode: 'box' | 'apron'): void {
@@ -562,37 +867,28 @@ function makeFlutedBaseGeo(): THREE.BufferGeometry {
   return g;
 }
 
-function buildHoops(scene: Scene): Group {
+// Pass 5: hoops + tower finials share ONE merged gold mesh/material.
+// Bronze poles/bases bake a bronze vertex tint into the same draw
+// (gold map × bronze ratio ≈ the old bronzeMat look at pole scale).
+function buildHoops(scene: Scene, goldParts: THREE.BufferGeometry[]): Group {
   const group = new THREE.Group();
-  const goldMat = new THREE.MeshStandardMaterial({
-    ...pbrMaps('metal', 1, true),
-    color: 0xf2cf6e, metalness: 1.0, roughness: 0.3,
-    envMapIntensity: 1.7, emissive: 0x6b4d08, emissiveIntensity: 0.3,
-  });
-  const bronzeMat = new THREE.MeshStandardMaterial({
-    color: 0xc9a24e, metalness: 0.9, roughness: 0.32,
-    envMapIntensity: 1.3, emissive: 0x3a2800, emissiveIntensity: 0.22,
-  });
-  // Torus segments trimmed 32×10 → 24×8 (Pass 2 reclaim, still smooth
-  // at XOR distances) to fund the fluted pedestals + base bands.
-  const ringGeo = new THREE.TorusGeometry(HOOP_DIAMETER / 2, 0.24, 8, 24);
-  const poleGeo = new THREE.CylinderGeometry(0.15, 0.26, 1, 12);
-  const collarGeo = new THREE.TorusGeometry(0.3, 0.09, 6, 12);
+  const groupName = 'Hoops';
+  group.name = groupName;
+  // Torus segments trimmed for Pass 5 (rings are seen at 15 m+ in VR):
+  // ring 18×6, collars 9×5, foot rings 10×5, poles 10-sided.
+  const ringGeo = new THREE.TorusGeometry(HOOP_DIAMETER / 2, 0.24, 6, 18);
+  const poleGeo = new THREE.CylinderGeometry(0.15, 0.26, 1, 10);
+  const collarGeo = new THREE.TorusGeometry(0.3, 0.09, 5, 9);
   const baseGeo = makeFlutedBaseGeo();
-  // Filigree beads (Pass 3): small forged-brass studs around each ring
-  // + a wider decorative foot ring — merged into the gold draw below.
   const beadGeo = new THREE.IcosahedronGeometry(0.11, 0);
-  const footRingGeo = new THREE.TorusGeometry(0.62, 0.1, 6, 14);
-  // Pass 2 draw-call trim: parts are baked into TWO merged meshes
-  // (gold: rings + collars; bronze: poles + fluted bases) instead of
-  // four InstancedMeshes. Identical triangles, −2 draw calls.
-  const goldParts: THREE.BufferGeometry[] = [];
-  const bronzeParts: THREE.BufferGeometry[] = [];
+  const footRingGeo = new THREE.TorusGeometry(0.62, 0.1, 5, 10);
+  const GOLD_TINT = new THREE.Color(1, 1, 1);
+  const BRONZE_TINT = ratioColor(0xc9a24e, 0xf2cf6e);
   const m = new THREE.Matrix4();
   const q = new THREE.Quaternion();
   const e = new THREE.Euler();
   const place = (
-    parts: THREE.BufferGeometry[], geo: THREE.BufferGeometry,
+    tint: THREE.Color, geo: THREE.BufferGeometry,
     px: number, py: number, pz: number,
     rx: number, ry: number, rz: number,
     sx = 1, sy = 1, sz = 1,
@@ -602,64 +898,41 @@ function buildHoops(scene: Scene): Group {
     m.compose(new THREE.Vector3(px, py, pz), q, new THREE.Vector3(sx, sy, sz));
     const g = geo.index ? geo.toNonIndexed() : geo.clone();
     g.applyMatrix4(m);
-    parts.push(g);
+    setConstantColor(g, tint);
+    goldParts.push(g);
   };
   for (const endX of [-HOOP_X, HOOP_X]) {
     for (let i = 0; i < 3; i++) {
       const h = HOOP_HEIGHTS[i]!;
       const z = HOOP_Z[i]!;
-      place(goldParts, ringGeo, endX, h, z, 0, Math.PI / 2, 0);
+      place(GOLD_TINT, ringGeo, endX, h, z, 0, Math.PI / 2, 0);
       const poleHeight = h - HOOP_DIAMETER / 2 + 0.3;
       const px = endX + (endX > 0 ? 0.45 : -0.45);
-      place(bronzeParts, poleGeo, px, poleHeight / 2, z, 0, 0, 0, 1, poleHeight, 1);
-      place(goldParts, collarGeo, px, poleHeight - 0.4, z, Math.PI / 2, 0, 0);
-      // Ornate band crowning the fluted pedestal.
-      place(goldParts, collarGeo, px, 1.04, z, Math.PI / 2, 0, 0, 1.5, 1.5, 1.5);
-      // Wide decorative foot ring at the pedestal base.
-      place(goldParts, footRingGeo, px, 0.14, z, Math.PI / 2, 0, 0);
-      // Filigree beads: crown + quarter points of the ring (ring plane
-      // is YZ after the π/2 yaw, so circle points are (h, z±r·sin)).
+      place(BRONZE_TINT, poleGeo, px, poleHeight / 2, z, 0, 0, 0, 1, poleHeight, 1);
+      place(GOLD_TINT, collarGeo, px, poleHeight - 0.4, z, Math.PI / 2, 0, 0);
+      place(GOLD_TINT, collarGeo, px, 1.04, z, Math.PI / 2, 0, 0, 1.5, 1.5, 1.5);
+      place(GOLD_TINT, footRingGeo, px, 0.14, z, Math.PI / 2, 0, 0);
       const rr = HOOP_DIAMETER / 2;
       for (const ba of [0, Math.PI / 2, Math.PI, -Math.PI / 2]) {
-        place(goldParts, beadGeo, endX, h + Math.sin(ba) * rr, z + Math.cos(ba) * rr, 0, 0, 0);
+        place(GOLD_TINT, beadGeo, endX, h + Math.sin(ba) * rr, z + Math.cos(ba) * rr, 0, 0, 0);
       }
-      place(bronzeParts, baseGeo, px, 0.55, z, 0, 0, 0);
+      place(BRONZE_TINT, baseGeo, px, 0.55, z, 0, 0, 0);
     }
   }
-  const mergeGeo = (parts: THREE.BufferGeometry[]): THREE.BufferGeometry => {
-    let total = 0;
-    for (const p of parts) total += (p.attributes.position as THREE.BufferAttribute).count;
-    const posA = new Float32Array(total * 3);
-    const norA = new Float32Array(total * 3);
-    const uvA = new Float32Array(total * 2);
-    let off = 0;
-    for (const p of parts) {
-      const n = (p.attributes.position as THREE.BufferAttribute).count;
-      posA.set((p.attributes.position as THREE.BufferAttribute).array as Float32Array, off * 3);
-      norA.set((p.attributes.normal as THREE.BufferAttribute).array as Float32Array, off * 3);
-      uvA.set((p.attributes.uv as THREE.BufferAttribute).array as Float32Array, off * 2);
-      off += n;
-    }
-    const out = new THREE.BufferGeometry();
-    out.setAttribute('position', new THREE.BufferAttribute(posA, 3));
-    out.setAttribute('normal', new THREE.BufferAttribute(norA, 3));
-    out.setAttribute('uv', new THREE.BufferAttribute(uvA, 2));
-    return out;
-  };
-  group.add(new THREE.Mesh(mergeGeo(goldParts), goldMat));
-  group.add(new THREE.Mesh(mergeGeo(bronzeParts), bronzeMat));
   scene.add(group);
   return group;
 }
 
-// Continuous exterior facade: a smooth stone ribbon wall following the
-// top-tier ellipse behind the stands (outer face 2.75 m out from the
-// top-tier centre curve, buried skirt to y=-1.2, coping line at the
-// eaves). One draw call replaces the see-through ring of rear posts
-// and diagonal braces, so the bowl reads as a solid monumental wall
-// from outside. UVs are pre-scaled for the shared repeat-3 stone maps.
+function makeGoldMaterial(): THREE.MeshStandardMaterial {
+  return new THREE.MeshStandardMaterial({
+    ...pbrMaps('metal', 1, true),
+    color: 0xf2cf6e, metalness: 1.0, roughness: 0.3,
+    vertexColors: true,
+    envMapIntensity: 1.7, emissive: 0x6b4d08, emissiveIntensity: 0.3,
+  });
+}
 function buildFacadeGeometry(): THREE.BufferGeometry {
-  const samples = 96;
+  const samples = 72;
   const fTop = 1.16 + 3 * 0.055;
   // Skirt buried to −2.4 m: extends the foundation below the sculpted
   // apron edge so the wall can never float where terrain rises to it.
@@ -731,77 +1004,43 @@ function buildFacadeGeometry(): THREE.BufferGeometry {
 // entry arches (all trim in ONE unit-box InstancedMesh with per-instance
 // colour), plus large hanging house banners as real notched geometry,
 // GPU-waved, no alphaTest.
-function buildStands(scene: Scene): { blocks: InstancedMesh; banners: InstancedMesh } {
+function buildStands(
+  scene: Scene,
+  stoneParts: THREE.BufferGeometry[],
+  trimEntries: TrimEntry[],
+  clothEntries: ClothEntry[],
+): { blocks: Mesh } {
   const segments = STAND_SEGMENTS;
   const tiers = STAND_TIERS;
   const blockGeo = new THREE.BoxGeometry(10.4, 1.5, 2.3);
   bakeVertexAO(blockGeo, 'box');
-  const blockMat = new THREE.MeshStandardMaterial({
+  const blockMat = new THREE.MeshLambertMaterial({
     // Warm oak tint deepens the wood albedo (Pass 1 read pale grey);
     // combined with the stronger baked tier AO this keeps contrast.
-    ...pbrMaps('wood', 2), color: 0xd3af83, roughness: 1, vertexColors: true, envMapIntensity: 0.2,
+    // Pass 5: Lambert (was Standard); 1.12x tint offsets IBL loss.
+    ...lambertMaps(pbrMaps('wood', 2)), vertexColors: true,
   });
-  const blocks = new THREE.InstancedMesh(blockGeo, blockMat, segments * tiers);
-  // benches/posts/rails + rear timber/braces/eaves/bands + 8 entry arches.
-  const trimCount = segments * tiers * 4 + segments * 20 + 320;
-  const trimGeo = new THREE.BoxGeometry(1, 1, 1);
-  bakeVertexAO(trimGeo, 'box');
-  const trim = new THREE.InstancedMesh(
-    trimGeo,
-    new THREE.MeshStandardMaterial({
-      color: 0xffffff, roughness: 0.85, metalness: 0.15, vertexColors: true,
-    }),
-    trimCount,
-  );
-  const bannerCount = segments * 2;
-  // Heraldic atlas cloth (Pass 3): one texture, per-instance house via
-  // aHouse. Flag segments trimmed 6×8 → 4×5 (perf gate) while crowd
-  // flags still rise 2 → 3 per segment in the same draw. Small waving crowd flags share THIS instanced
-  // mesh (scaled per instance) — instances at [bannerCount, …).
-  const bannerGeo = makeFlagGeometry(2.7, 4.3, 4, 5, 'notch');
-  const bannersHouse = addHouseAttribute(bannerGeo, bannerCount + segments * 3);
-  const banners = new THREE.InstancedMesh(
-    bannerGeo,
-    makeClothMaterial(houseAtlasTexture(), 0.14),
-    bannerCount + segments * 3,
-  );
-  // Continuous heavy stone foundation plinth under the whole bowl.
-  const plinth = new THREE.InstancedMesh(
-    new THREE.BoxGeometry(10.6, 1.7, 3.4),
-    new THREE.MeshStandardMaterial({ ...pbrMaps('stone', 3), roughness: 1, envMapIntensity: 0.18 }),
-    segments,
-  );
-  // Warm hanging lanterns along the eaves walkway (basic material,
-  // instanced — no extra lights, no shadow cost). Enlarged + brighter
-  // in Pass 2 so the rim glows warm against the dusk stands.
-  const lanterns = new THREE.InstancedMesh(
-    new THREE.BoxGeometry(0.3, 0.44, 0.3),
-    new THREE.MeshBasicMaterial({ color: 0xffd9a0, fog: true }),
-    segments * 2,
-  );
-  // (House trim bands ride the shared trim instanced mesh as thin
-  // boxes — see banner loop. Pass 2 draw-call trim.)
-  // Solid stone exterior wall behind the stands (see builder above).
-  const facade = new THREE.Mesh(
-    buildFacadeGeometry(),
-    new THREE.MeshStandardMaterial({
-      ...pbrMaps('stone', 3), color: 0xb2a695, roughness: 1, vertexColors: true, envMapIntensity: 0.18,
-    }),
-  );
-  facade.castShadow = false;
-  facade.receiveShadow = false;
-  facade.frustumCulled = false;
-  scene.add(facade);
+  blockMat.color = scaledColor(0xd3af83, 1.12);
+  // Pass 5: tier blocks bake into ONE merged mesh (non-instanced) so
+  // the wood Lambert shares the terrain/stone shader program.
+  const blockMatrices: THREE.Matrix4[] = [];
+  // Heraldic banners + crowd flags bake into the shared cloth mesh.
+  // Trim count reclaimed: benches/posts/rails + timber/braces/eaves/
+  // bands + arches + lanterns (see putTrim / lantern pushes below).
+  const bannerGeo = makeFlagGeometry(2.7, 4.3, 3, 3, 'notch');
+  const plinthGeo = new THREE.BoxGeometry(10.6, 1.7, 3.4);
+  const WHITE = new THREE.Color(1, 1, 1);
+  // Solid stone facade bakes into the shared stone mesh (tint folded
+  // into its baked AO vertex colours; merged material colour is white).
+  const facadeGeo = buildFacadeGeometry();
+  multiplyColors(facadeGeo, new THREE.Color(0xb2a695));
+  stoneParts.push(facadeGeo);
   const m = new THREE.Matrix4();
   const q = new THREE.Quaternion();
   const e = new THREE.Euler();
   const p = new THREE.Vector3();
   const s = new THREE.Vector3();
   const col = new THREE.Color();
-  let bi = 0;
-  let ti = 0;
-  let ni = 0;
-  let fi = 0;
   const qLocal = new THREE.Quaternion();
   const putTrim = (
     x: number, y: number, z: number, yaw: number,
@@ -821,9 +1060,8 @@ function buildStands(scene: Scene): { blocks: InstancedMesh; banners: InstancedM
     p.set(x, y, z);
     s.set(sx, sy, sz);
     m.compose(p, q, s);
-    trim.setMatrixAt(ti, m);
-    trim.setColorAt(ti, col.setHex(hex));
-    ti++;
+    col.setHex(hex);
+    trimEntries.push({ matrix: m.clone(), r: col.r, g: col.g, b: col.b, ao: true });
   };
   for (let i = 0; i < segments; i++) {
     const a = (i / segments) * Math.PI * 2;
@@ -842,13 +1080,16 @@ function buildStands(scene: Scene): { blocks: InstancedMesh; banners: InstancedM
       p.set(cx, cy, cz);
       s.set(1, 1, 1);
       m.compose(p, q, s);
-      blocks.setMatrixAt(bi++, m);
+      blockMatrices.push(m.clone());
       if (t === 0) {
         q.setFromEuler(new THREE.Euler(0, yaw, 0));
         p.set(ca * (PITCH_LENGTH / 2) * 1.13, 0.32, sa * ((PITCH_WIDTH / 2) * 1.13 + 0.4));
         s.set(1, 1, 1);
         m.compose(p, q, s);
-        plinth.setMatrixAt(i, m);
+        const pg = plinthGeo.index ? plinthGeo.toNonIndexed() : plinthGeo.clone();
+        pg.applyMatrix4(m);
+        setConstantColor(pg, WHITE);
+        stoneParts.push(pg);
       }
       const hl = Math.hypot(cx, cz) || 1;
       const ix = -cx / hl;
@@ -875,22 +1116,10 @@ function buildStands(scene: Scene): { blocks: InstancedMesh; banners: InstancedM
     const railY = 0.8 + 3 * 1.5 + 0.75;
     putTrim(cxTop + ixTop * 1.25, railY + 0.62, czTop + izTop * 1.25, yaw, 7.7, 0.1, 0.1, 0x2f2a24);
     putTrim(cxTop + ixTop * 1.25, railY + 0.32, czTop + izTop * 1.25, yaw, 7.7, 0.07, 0.07, 0x2f2a24);
-    for (const off of [-2.6, 2.6]) {
-      putTrim(cxTop + ixTop * 1.25 + tx * off, railY + 0.31, czTop + izTop * 1.25 + tz * off, yaw, 0.09, 0.64, 0.09, 0x3a3227);
-    }
-    // Rear timber posts, diagonal cross-bracing, overhanging eaves, and
-    // a house-colour trim band around the outer bowl.
-    // House trim band follows the quadrant (Pass 3), resolved below
-    // from the band's actual world position.
-    // Rear posts only (Pass 2 reclaim): the diagonal braces sat in
-    // the hidden gap between the stands and the solid facade — never
-    // visible from pitch or outside — so they were pure cost.
-    for (const sideSign of [-1, 1] as const) {
-      putTrim(
-        cxTop - ixTop * 1.42 + tx * 3.15 * sideSign, 3.55, czTop - izTop * 1.42 + tz * 3.15 * sideSign,
-        yaw, 0.28, 7.1, 0.28, 0x4a3018,
-      );
-    }
+    // Pass 5 hidden-trim reclaim (balusters removed below).
+    // Pass 5 hidden-trim reclaim: rear posts in the stands/facade
+    // gap were fully occluded (facade + tier blocks + eave cover
+    // them from every reachable viewpoint) - removed.
     putTrim(cxTop - ixTop * 0.12, railY + 1.08, czTop - izTop * 0.12, yaw, 8.05, 0.16, 2.35, 0x5c3e24);
     putTrim(cxTop - ixTop * 1.22, railY + 0.92, czTop - izTop * 1.22, yaw, 8.05, 0.36, 0.2, 0x4a3018);
     const fBand = 1.16 + 2 * 0.055;
@@ -970,12 +1199,10 @@ function buildStands(scene: Scene): { blocks: InstancedMesh; banners: InstancedM
       p.set(mx, my, mz);
       s.set(1.0, bannerH / 4.3, 1);
       m.compose(p, q, s);
-      banners.setMatrixAt(ni, m);
-      bannersHouse[ni] = houseIdx;
-      // Secondary-colour band near the top of the banner — a thin
-      // box in the shared trim instanced mesh (visible both sides).
+      clothEntries.push({ geo: bannerGeo, matrix: m.clone(), house: houseIdx, amp: 0.14 });
+      // Secondary-colour band near the top of the banner - a thin
+      // box in the shared trim pass (visible both sides).
       putTrim(mx, bannerTopY - 0.55, mz, byaw, 2.7, 0.75, 0.06, pair.secondary);
-      ni++;
     }
     // Crowd flags: four per segment between/behind the tall banners,
     // hanging in a plane 0.35 m closer to the pitch so layered cloth
@@ -989,28 +1216,26 @@ function buildStands(scene: Scene): { blocks: InstancedMesh; banners: InstancedM
       p.set(mx, bannerTopY - 0.8, mz);
       s.set(1.5 / 2.7, 1.5 / 4.3, 1);
       m.compose(p, q, s);
-      banners.setMatrixAt(bannerCount + fi, m);
-      bannersHouse[bannerCount + fi] = houseIndexForPosition(mx, mz);
-      fi++;
+      clothEntries.push({ geo: bannerGeo, matrix: m.clone(), house: houseIndexForPosition(mx, mz), amp: 0.14 });
     }
     for (const sideSign of [-1, 1] as const) {
       p.set(cxTop + ixTop * 1.55 + tx * 3.4 * sideSign, railY + 0.72, czTop + izTop * 1.55 + tz * 3.4 * sideSign);
       q.setFromEuler(new THREE.Euler(0, yaw, 0));
       s.set(1, 1, 1);
       m.compose(p, q, s);
-      lanterns.setMatrixAt(i * 2 + (sideSign > 0 ? 1 : 0), m);
+      col.setHex(0xffd9a0).multiplyScalar(2.2);
+      trimEntries.push({ matrix: m.clone(), r: col.r, g: col.g, b: col.b, ao: false });
     }
   }
-  blocks.count = bi;
-  trim.count = ti;
-  banners.count = ni + fi;
-  (bannerGeo.getAttribute('aHouse') as THREE.InstancedBufferAttribute).needsUpdate = true;
-  for (const im of [blocks, trim, banners, plinth, lanterns]) {
-    im.instanceMatrix.needsUpdate = true;
-    if (im.instanceColor) im.instanceColor.needsUpdate = true;
-    scene.add(im);
-  }
-  return { blocks, banners };
+  const blockParts = blockMatrices.map((mm) => {
+    const g = blockGeo.index ? blockGeo.toNonIndexed() : blockGeo.clone();
+    g.applyMatrix4(mm);
+    return g;
+  });
+  const blocks = new THREE.Mesh(mergeGeometries(blockParts), blockMat);
+  blocks.frustumCulled = false;
+  scene.add(blocks);
+  return { blocks };
 }
 
 // SIXTEEN tall spectator towers ringing the oval (Pass 3) — the iconic
@@ -1025,7 +1250,99 @@ function buildStands(scene: Scene): { blocks: InstancedMesh; banners: InstancedM
 // embers are baked into the flame geometry); per-tower trim was slimmed (segmented battens, pitch-face
 // balconies only) to fund the 4× tower count within budget. Every
 // tower's cloth, trim and pennants use its quadrant House (houses.ts).
-function buildTowers(scene: Scene): { boxes: InstancedMesh; drapes: InstancedMesh } {
+
+// Pass 5 unified flame material: ONE ShaderMaterial program for the
+// tower brazier flames (aMode 0, instanced flicker), the sunbeam
+// shafts (aMode 1, uv-fade soft light) and the dragon fire cone
+// (aMode 2, instanced, uPuff radius scale). Vertex colours carry the
+// tint; additive blending, depthWrite off everywhere.
+function makeUnifiedFlameMaterial(
+  flameTime: { value: number },
+  flamePuff: { value: number },
+): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+    fog: false,
+    vertexColors: true,
+    uniforms: { uTime: flameTime, uPuff: flamePuff },
+    vertexShader: [
+      'uniform float uTime;',
+      'uniform float uPuff;',
+      'attribute float aMode;',
+      'varying vec3 vColor;',
+      'varying vec2 vUv;',
+      'varying float vMode;',
+      'varying float vDist;',
+      'varying float vZ;',
+      'void main() {',
+      '  vColor = color;',
+      '  vUv = uv;',
+      '  vMode = aMode;',
+      '  vZ = position.z;',
+      '  vec3 transformed = position;',
+      '  if (aMode < 0.5) {',
+      '    vec3 ipos = instanceMatrix[3].xyz;',
+      '    float ph = fract(sin(dot(ipos.xz, vec2(12.9898, 78.233))) * 43758.5453) * 6.28318;',
+      '    float fl = sin(uTime * 11.0 + ph) * 0.5 + sin(uTime * 23.0 + ph * 1.7) * 0.3;',
+      '    float tipK = clamp(transformed.y * 1.4, 0.0, 1.0);',
+      '    float ember = step(0.95, transformed.y);',
+      '    float rise = fract(uTime * 0.22 + ph * 0.37);',
+      '    transformed.y *= 1.0 + fl * 0.28 * tipK + ember * rise * 0.16;',
+      '    transformed.x += (sin(uTime * 9.0 + ph) * 0.05 + sin(uTime * 17.0 + ph) * 0.02) * tipK * (1.0 + ember * 1.8);',
+      '    transformed.z += cos(uTime * 7.3 + ph) * 0.05 * tipK * (1.0 + ember * 1.8);',
+      '    vec4 mv0 = modelViewMatrix * instanceMatrix * vec4(transformed, 1.0);',
+      '    vDist = -mv0.z;',
+      '    gl_Position = projectionMatrix * mv0;',
+      '  } else if (aMode < 1.5) {',
+      '    vec4 wp = modelMatrix * vec4(transformed, 1.0);',
+      '    vDist = distance(wp.xyz, cameraPosition);',
+      '    gl_Position = projectionMatrix * viewMatrix * wp;',
+      '  } else {',
+      '    transformed.xy *= uPuff;',
+      '    vec4 mv2 = modelViewMatrix * instanceMatrix * vec4(transformed, 1.0);',
+      '    vDist = -mv2.z;',
+      '    gl_Position = projectionMatrix * mv2;',
+      '  }',
+      '}',
+    ].join('\n'),
+    fragmentShader: [
+      'uniform float uTime;',
+      'uniform float uPuff;',
+      'varying vec3 vColor;',
+      'varying vec2 vUv;',
+      'varying float vMode;',
+      'varying float vDist;',
+      'varying float vZ;',
+      'void main() {',
+      '  if (vMode < 0.5) { gl_FragColor = vec4(vColor, 0.92); return; }',
+      '  if (vMode < 1.5) {',
+      '    float edge = pow(sin(vUv.x * 3.14159), 2.0);',
+      '    float len = smoothstep(0.0, 0.30, vUv.y) * (0.35 + 0.65 * vUv.y);',
+      '    float drift = 0.82 + 0.18 * sin(uTime * 0.27 + vUv.x * 9.0 + vUv.y * 5.0);',
+      '    float nearFade = smoothstep(10.0, 42.0, vDist);',
+      '    float a = edge * len * drift * nearFade * 0.075;',
+      '    gl_FragColor = vec4(vColor, a);',
+      '    return;',
+      '  }',
+      '  float t2 = clamp((vZ + 3.5) / 7.0, 0.0, 1.0);',
+      '  float tip2 = 1.0 - t2;',
+      '  float flick2 = 0.85 + 0.15 * sin(uTime * 31.0 + t2 * 14.0);',
+      '  gl_FragColor = vec4(vColor, 0.55 * pow(tip2, 1.4) * flick2 * uPuff);',
+      '}',
+    ].join('\n'),
+  });
+}
+
+function buildTowers(
+  scene: Scene,
+  stoneParts: THREE.BufferGeometry[],
+  trimEntries: TrimEntry[],
+  clothEntries: ClothEntry[],
+  goldParts: THREE.BufferGeometry[],
+): { flames: InstancedMesh; flameMat: THREE.ShaderMaterial; flamePuff: { value: number }; roofsParts: THREE.BufferGeometry[] } {
   const COUNT = 16;
   const RING_RX = 88;
   const RING_RZ = 43;
@@ -1039,29 +1356,18 @@ function buildTowers(scene: Scene): { boxes: InstancedMesh; drapes: InstancedMes
   const lvlH = 2.4;
 
   const geo = new THREE.BoxGeometry(4.6, 1, 4.6);
-  const mat = new THREE.MeshStandardMaterial({ ...pbrMaps('stone', 3), color: 0xcbb693, roughness: 1, envMapIntensity: 0.35 });
-  const boxes = new THREE.InstancedMesh(geo, mat, COUNT * 24);
-  const roofGeo = new THREE.ConeGeometry(3.9, 2.6, 8);
-  const roofMat = new THREE.MeshStandardMaterial({ ...pbrMaps('slate', 3), color: 0x8fa0b4, roughness: 0.95, envMapIntensity: 0.35 });
-  const roofs = new THREE.InstancedMesh(roofGeo, roofMat, COUNT * 7);
-  const trim = new THREE.InstancedMesh(
-    new THREE.BoxGeometry(1, 1, 1),
-    new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.88, metalness: 0.08, envMapIntensity: 0.2 }),
-    COUNT * 56,
-  );
-  const finialMat = new THREE.MeshStandardMaterial({
-    ...pbrMaps('metal', 1, true),
-    color: 0xecc25e, metalness: 1.0, roughness: 0.32,
-    envMapIntensity: 1.6, emissive: 0x2a1d00, emissiveIntensity: 0.25,
-  });
-  const finials = new THREE.InstancedMesh(new THREE.ConeGeometry(0.28, 4.8, 8), finialMat, COUNT);
-  const towerCloth = makeClothMaterial(houseAtlasTexture(), 0.26);
-  const drapeGeo = makeFlagGeometry(1.9, 15, 4, 7, 'point');
-  const drapesHouse = addHouseAttribute(drapeGeo, COUNT * 2);
-  const drapes = new THREE.InstancedMesh(drapeGeo, towerCloth, COUNT * 2);
-  const pennantGeo = makeFlagGeometry(1.3, 3.2, 4, 6, 'notch');
-  const pennantsHouse = addHouseAttribute(pennantGeo, COUNT * 2);
-  const pennants = new THREE.InstancedMesh(pennantGeo, towerCloth, COUNT * 2);
+  // Pass 5: tower boxes bake into the shared stone mesh, slate cones
+  // into roofsParts (merged with castle roofs in buildPitch), gold
+  // spires into the shared gold mesh. Cone bases are buried in the
+  // tier below, so openEnded caps are invisible (tri saving).
+  const roofGeo = new THREE.ConeGeometry(3.9, 2.6, 6, 1, true);
+  const roofsParts: THREE.BufferGeometry[] = [];
+  const ROOF_TINT = new THREE.Color(0x8fa0b4).multiplyScalar(1.12);
+  const STONE_TINT = new THREE.Color(0xcbb693);
+  const finialGeo = new THREE.ConeGeometry(0.28, 4.8, 6, 1, true);
+  const GOLD_TINT_F = new THREE.Color(1, 1, 1);
+  const drapeGeo = makeFlagGeometry(1.9, 15, 3, 5, 'point');
+  const pennantGeo = makeFlagGeometry(1.3, 3.2, 3, 4, 'notch');
 
   // Brazier flames: merged two-cone fire (bright core inside orange
   // outer tongue) + three baked ember tetrahedra stacked above the
@@ -1071,7 +1377,7 @@ function buildTowers(scene: Scene): { boxes: InstancedMesh; drapes: InstancedMes
   const flameTime = { value: 0 };
   timeUniforms.push(flameTime);
   const flamePart = (r: number, h: number, yOff: number, cr: number, cg: number, cb: number): THREE.BufferGeometry => {
-    const g = new THREE.ConeGeometry(r, h, 8, 1, true).toNonIndexed();
+    const g = new THREE.ConeGeometry(r, h, 6, 1, true).toNonIndexed();
     g.translate(0, yOff, 0);
     const n = (g.attributes.position as THREE.BufferAttribute).count;
     const colA = new Float32Array(n * 3);
@@ -1112,30 +1418,10 @@ function buildTowers(scene: Scene): { boxes: InstancedMesh; drapes: InstancedMes
     emberPart(0.07, 1.42, 0.04),
     emberPart(-0.05, 1.78, -0.03),
   ]);
-  const flameMat = new THREE.MeshBasicMaterial({
-    vertexColors: true, transparent: true, opacity: 0.92,
-    blending: THREE.AdditiveBlending, depthWrite: false, fog: true,
-  });
-  flameMat.onBeforeCompile = (shader) => {
-    shader.uniforms['uTime'] = flameTime;
-    shader.vertexShader = shader.vertexShader
-      .replace('#include <common>', '#include <common>\nuniform float uTime;')
-      .replace('#include <begin_vertex>', [
-        '#include <begin_vertex>',
-        '{',
-        '  vec3 ipos = instanceMatrix[3].xyz;',
-        '  float ph = fract(sin(dot(ipos.xz, vec2(12.9898, 78.233))) * 43758.5453) * 6.28318;',
-        '  float fl = sin(uTime * 11.0 + ph) * 0.5 + sin(uTime * 23.0 + ph * 1.7) * 0.3;',
-        '  float tipK = clamp(transformed.y * 1.4, 0.0, 1.0);',
-        '  float ember = step(0.95, transformed.y);',
-        '  float rise = fract(uTime * 0.22 + ph * 0.37);',
-        '  transformed.y *= 1.0 + fl * 0.28 * tipK + ember * rise * 0.16;',
-        '  transformed.x += (sin(uTime * 9.0 + ph) * 0.05 + sin(uTime * 17.0 + ph) * 0.02) * tipK * (1.0 + ember * 1.8);',
-        '  transformed.z += cos(uTime * 7.3 + ph) * 0.05 * tipK * (1.0 + ember * 1.8);',
-        '}',
-      ].join('\n'));
-  };
-  flameMat.customProgramCacheKey = () => 'quest-flame-v2';
+  // Pass 5 unified flame ShaderMaterial (tower flames + sunbeams +
+  // dragon cone share ONE program; aMode selects the vertex path).
+  const flamePuff = { value: 1 };
+  const flameMat = makeUnifiedFlameMaterial(flameTime, flamePuff);
   const flames = new THREE.InstancedMesh(flameGeo, flameMat, COUNT * 4);
   flames.renderOrder = 6;
 
@@ -1143,12 +1429,13 @@ function buildTowers(scene: Scene): { boxes: InstancedMesh; drapes: InstancedMes
   const q = new THREE.Quaternion();
   const e = new THREE.Euler();
   const col = new THREE.Color();
-  let idx = 0;
-  let di = 0;
-  let pi = 0;
-  let ri = 0;
-  let ti = 0;
   let fli = 0;
+  const bakeBox = () => {
+    const g = geo.index ? geo.toNonIndexed() : geo.clone();
+    g.applyMatrix4(m);
+    setConstantColor(g, STONE_TINT);
+    stoneParts.push(g);
+  };
   const qLocal = new THREE.Quaternion();
   const putTrim = (
     x: number, y: number, z: number, yaw: number,
@@ -1166,9 +1453,9 @@ function buildTowers(scene: Scene): { boxes: InstancedMesh; drapes: InstancedMes
       q.multiply(qLocal);
     }
     m.compose(new THREE.Vector3(x, y, z), q, new THREE.Vector3(sx, sy, sz));
-    trim.setMatrixAt(ti, m);
-    trim.setColorAt(ti, col.setHex(hex));
-    ti++;
+    col.setHex(hex);
+    if (hex === GOLD) col.multiplyScalar(2.2);
+    trimEntries.push({ matrix: m.clone(), r: col.r, g: col.g, b: col.b, ao: true });
   };
 
   for (let ci = 0; ci < COUNT; ci++) {
@@ -1202,12 +1489,12 @@ function buildTowers(scene: Scene): { boxes: InstancedMesh; drapes: InstancedMes
     // Corbelled flared base buried below terrain (never floats).
     m.makeScale(1.4 * ws, 3.2, 1.4 * ws);
     m.setPosition(cx, gy + 0.2, cz);
-    boxes.setMatrixAt(idx++, m);
+    bakeBox();
     for (let lvl = 0; lvl < levels; lvl++) {
       const w = (lvl < 3 ? 1.24 - lvl * 0.09 : 1.06 - (lvl - 2) * 0.045) * ws;
       m.makeScale(w, lvlH + 0.05, w);
       m.setPosition(cx, gy + lvlH / 2 + lvl * lvlH, cz);
-      boxes.setMatrixAt(idx++, m);
+      bakeBox();
       // Horizontal timber band capping each level (framed floor slab).
       putTrim(cx, gy + (lvl + 1) * lvlH - 0.16, cz, 0, 4.6 * w + 0.24 * ws, 0.3, 4.6 * w + 0.24 * ws, lvl % 2 ? TIMBER : TIMBER_DARK);
     }
@@ -1227,7 +1514,7 @@ function buildTowers(scene: Scene): { boxes: InstancedMesh; drapes: InstancedMes
     // Gallery platform + parapets + corner posts to the roof.
     m.makeScale(1.45 * ws, 1.0, 1.45 * ws);
     m.setPosition(cx, topY + 0.5, cz);
-    boxes.setMatrixAt(idx++, m);
+    bakeBox();
     const half = 3.2 * ws;
     const plen = 6.7 * ws;
     const par: [number, number, number, number][] = [
@@ -1236,12 +1523,12 @@ function buildTowers(scene: Scene): { boxes: InstancedMesh; drapes: InstancedMes
     for (const [ox, oz, sx, sz] of par) {
       m.makeScale(sx / 4.6, 0.9, sz / 4.6);
       m.setPosition(cx + ox, topY + 1.45, cz + oz);
-      boxes.setMatrixAt(idx++, m);
+      bakeBox();
     }
     for (const [ox, oz] of [[-2.7, -2.7], [2.7, -2.7], [-2.7, 2.7], [2.7, 2.7]] as [number, number][]) {
       m.makeScale((0.35 * ws) / 4.6, 2.8, (0.35 * ws) / 4.6);
       m.setPosition(cx + ox * ws, topY + 2.4, cz + oz * ws);
-      boxes.setMatrixAt(idx++, m);
+      bakeBox();
     }
     // Angled stone corbels under the platform.
     for (const [ox, oz] of [[-2.3, -2.3], [2.3, -2.3], [-2.3, 2.3], [2.3, 2.3]] as [number, number][]) {
@@ -1291,36 +1578,48 @@ function buildTowers(scene: Scene): { boxes: InstancedMesh; drapes: InstancedMes
     // Stepped slate pavilion roofs + dormer spirelets + gold spire.
     m.makeScale(rs, rs, rs);
     m.setPosition(cx, topY + 2.9 * rs, cz);
-    roofs.setMatrixAt(ri++, m);
+    { const rg = roofGeo.index ? roofGeo.toNonIndexed() : roofGeo.clone();
+    rg.applyMatrix4(m);
+    setConstantColor(rg, ROOF_TINT);
+    roofsParts.push(rg); }
     m.makeScale(0.72 * rs, 0.88 * rs, 0.72 * rs);
     m.setPosition(cx, topY + 4.55 * rs, cz);
-    roofs.setMatrixAt(ri++, m);
+    { const rg = roofGeo.index ? roofGeo.toNonIndexed() : roofGeo.clone();
+    rg.applyMatrix4(m);
+    setConstantColor(rg, ROOF_TINT);
+    roofsParts.push(rg); }
     m.makeScale(0.48 * rs, 0.72 * rs, 0.48 * rs);
     m.setPosition(cx, topY + 5.95 * rs, cz);
-    roofs.setMatrixAt(ri++, m);
+    { const rg = roofGeo.index ? roofGeo.toNonIndexed() : roofGeo.clone();
+    rg.applyMatrix4(m);
+    setConstantColor(rg, ROOF_TINT);
+    roofsParts.push(rg); }
     for (const [ox, oz] of [[-2.7, -2.7], [2.7, 2.7]] as [number, number][]) {
       m.makeScale(0.3 * rs, 0.55 * rs, 0.3 * rs);
       m.setPosition(cx + ox * ws, topY + 4.0 * rs, cz + oz * ws);
-      roofs.setMatrixAt(ri++, m);
+      { const rg = roofGeo.index ? roofGeo.toNonIndexed() : roofGeo.clone();
+    rg.applyMatrix4(m);
+    setConstantColor(rg, ROOF_TINT);
+    roofsParts.push(rg); }
     }
     m.makeScale(rs, rs, rs);
     m.setPosition(cx, topY + 9.1 * rs, cz);
-    finials.setMatrixAt(ci, m);
+    const fg = finialGeo.index ? finialGeo.toNonIndexed() : finialGeo.clone();
+    fg.applyMatrix4(m);
+    setConstantColor(fg, GOLD_TINT_F);
+    goldParts.push(fg);
     // Heraldic drapes on the pitch-facing sides, hanging clear of
     // the shaft (standoff 2.65·ws beats band protrusion + cloth sway).
     const drapeLen = levels * lvlH - 3;
     const drapeCY = gy + (levels * lvlH) / 2 + 0.6;
     for (const [fx, fz] of faces) {
-      if (di >= COUNT * 2) break;
       e.set(0, Math.atan2(fx, fz), 0);
       q.setFromEuler(e);
       m.compose(
         new THREE.Vector3(cx + fx * 2.68 * ws, drapeCY, cz + fz * 2.68 * ws),
         q, new THREE.Vector3(ws, drapeLen / 15, 1),
       );
-      drapes.setMatrixAt(di, m);
-      drapesHouse[di] = houseIdx;
-      di++;
+      clothEntries.push({ geo: drapeGeo, matrix: m.clone(), house: houseIdx, amp: 0.26 });
     }
     // Long swallowtail pennants from the finial crossbar ends,
     // both in the tower's quadrant House.
@@ -1329,38 +1628,35 @@ function buildTowers(scene: Scene): { boxes: InstancedMesh; drapes: InstancedMes
       e.set(0, 0, 0);
       q.setFromEuler(e);
       m.compose(new THREE.Vector3(cx + px2 * rs, penY, cz), q, new THREE.Vector3(rs, rs, rs));
-      pennants.setMatrixAt(pi, m);
-      pennantsHouse[pi] = houseIdx;
-      pi++;
+      clothEntries.push({ geo: pennantGeo, matrix: m.clone(), house: houseIdx, amp: 0.26 });
     }
   }
-  boxes.count = idx;
-  roofs.count = ri;
-  drapes.count = di;
-  pennants.count = pi;
-  trim.count = ti;
   flames.count = fli;
-  (drapeGeo.getAttribute('aHouse') as THREE.InstancedBufferAttribute).needsUpdate = true;
-  (pennantGeo.getAttribute('aHouse') as THREE.InstancedBufferAttribute).needsUpdate = true;
-  for (const im of [boxes, roofs, finials, drapes, pennants, trim, flames] as InstancedMesh[]) {
-    im.instanceMatrix.needsUpdate = true;
-    if (im.instanceColor) im.instanceColor.needsUpdate = true;
-    scene.add(im);
-  }
-  return { boxes, drapes };
+  flames.instanceMatrix.needsUpdate = true;
+  scene.add(flames);
+  return { flames, flameMat, flamePuff, roofsParts };
 }
 
 export type PitchVisual = {
   field: Mesh;
   hoops: Group;
-  stands: { blocks: InstancedMesh; banners: InstancedMesh };
-  towers: { boxes: InstancedMesh; drapes: InstancedMesh };
+  stands: { blocks: Mesh };
+  towers: { flames: InstancedMesh };
   vista: VistaVisual;
   castle: CastleVisual;
   crowd: CrowdVisual;
   dragon: DragonVisual;
   update: (time: number) => void;
 };
+
+// Carmack hygiene (Pass 5): freeze static subtrees so the per-frame
+// matrix compose/updateMatrix()/normalMatrix work is skipped.
+export function freezeStaticTree(root: THREE.Object3D): void {
+  root.traverse((obj) => {
+    obj.updateMatrix();
+    obj.matrixAutoUpdate = false;
+  });
+}
 
 // True when the segment prev→curr passes through a hoop disc (YZ plane at ±HOOP_X).
 export function hoopPass(
@@ -1385,15 +1681,7 @@ export function hoopPass(
   return false;
 }
 
-// Soft additive god-ray shafts slanting along the sun direction
-// across the pitch and past the castle (1 draw). Each shaft is a
-// quad aligned with −SUN_DIR; fragment fades soften both edges and
-// both ends (uv-based, no alphaTest, depthWrite off) with a slow
-// drift so the light feels alive. Rolls vary per shaft so some
-// shafts always face the camera from any seat.
-function buildSunbeams(scene: Scene): Mesh {
-  const uTime = { value: 0 };
-  timeUniforms.push(uTime);
+function buildSunbeams(scene: Scene, flameMat: THREE.ShaderMaterial): THREE.InstancedMesh {
   const sunDir = SUN_DIR.clone().normalize();
   const w0 = new THREE.Vector3().crossVectors(sunDir, new THREE.Vector3(0, 1, 0)).normalize();
   const v0 = new THREE.Vector3().crossVectors(sunDir, w0).normalize();
@@ -1427,55 +1715,28 @@ function buildSunbeams(scene: Scene): Mesh {
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(positions), 3));
   geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(uvs), 2));
-  const mat = new THREE.ShaderMaterial({
-    transparent: true,
-    depthWrite: false,
-    blending: THREE.AdditiveBlending,
-    side: THREE.DoubleSide,
-    fog: false,
-    uniforms: {
-      uTime,
-      uColor: { value: new THREE.Color(0xffd9a0) },
-    },
-    vertexShader: [
-      'varying vec2 vUv;',
-      'varying float vDist;',
-      'void main() {',
-      '  vUv = uv;',
-      '  vec4 wp = modelMatrix * vec4(position, 1.0);',
-      '  vDist = distance(wp.xyz, cameraPosition);',
-      '  gl_Position = projectionMatrix * viewMatrix * wp;',
-      '}',
-    ].join('\n'),
-    fragmentShader: [
-      'uniform float uTime;',
-      'uniform vec3 uColor;',
-      'varying vec2 vUv;',
-      'varying float vDist;',
-      'void main() {',
-      '  float edge = pow(sin(vUv.x * 3.14159), 2.0);',
-      '  float len = smoothstep(0.0, 0.30, vUv.y) * (0.35 + 0.65 * vUv.y);',
-      '  float drift = 0.82 + 0.18 * sin(uTime * 0.27 + vUv.x * 9.0 + vUv.y * 5.0);',
-      // Near fade: a shaft crossing the camera dissolves instead of
-      // slicing the screen. Alpha 0.05 → 0.075 (Pass 3): gently
-      // visible in stills, but the perf flyby showed 0.11 + soft
-      // edges reading as hard white contrails at close range — so
-      // edges harden to pow2 falloff and the near fade widens.
-      '  float nearFade = smoothstep(10.0, 42.0, vDist);',
-      '  float a = edge * len * drift * nearFade * 0.075;',
-      '  gl_FragColor = vec4(uColor, a);',
-      '}',
-    ].join('\n'),
-  });
-  const mesh = new THREE.Mesh(geo, mat);
+  const vertCount = positions.length / 3;
+  geo.setAttribute('aMode', new THREE.BufferAttribute(new Float32Array(vertCount).fill(1), 1));
+  const beamCol = new Float32Array(vertCount * 3);
+  for (let i = 0; i < vertCount; i++) {
+    beamCol[i * 3] = 1.0;
+    beamCol[i * 3 + 1] = 0.85;
+    beamCol[i * 3 + 2] = 0.63;
+  }
+  geo.setAttribute('color', new THREE.BufferAttribute(beamCol, 3));
+  const mesh = new THREE.InstancedMesh(geo, flameMat, 1);
+  mesh.setMatrixAt(0, new THREE.Matrix4());
+
   mesh.renderOrder = 7;
   mesh.frustumCulled = false;
   mesh.name = 'Sunbeams';
   scene.add(mesh);
+  freezeStaticTree(mesh);
   return mesh;
 }
 
 export function buildPitch(scene: Scene, renderer: THREE.WebGLRenderer): PitchVisual {
+  initTextureLoader(renderer);
   // Golden-lavender valley mist (Pass 3): distant hills layer into
   // soft aerial perspective instead of flat blue-grey/beige wash.
   // Near/far keep the castle (~180 m) and ridge ring readable; the
@@ -1497,34 +1758,120 @@ export function buildPitch(scene: Scene, renderer: THREE.WebGLRenderer): PitchVi
   bakeGoldenHourEnvironment(scene, renderer);
   void applyHdriSky(scene, renderer);
 
-  const grassDetail = pbrMaps('grass', 18);
-  const field = new THREE.Mesh(
-    new THREE.CircleGeometry(1, 48),
-    new THREE.MeshStandardMaterial({
-      map: makeGrassTexture(),
-      normalMap: grassDetail.normalMap,
-      roughnessMap: grassDetail.roughnessMap,
-      roughness: 1,
-      envMapIntensity: 0.15,
-    })
-  );
+  const grassDetail = pbrMaps('grass', 18, false, { albedo: false });
+  const fieldMat = new THREE.MeshLambertMaterial({
+    map: makeGrassTexture(),
+    normalMap: grassDetail.normalMap,
+    vertexColors: true,
+  });
+  fieldMat.color = new THREE.Color(1.1, 1.1, 1.1);
+  const fieldGeo = new THREE.CircleGeometry(1, 48);
+  setConstantColor(fieldGeo, new THREE.Color(1, 1, 1));
+  const field = new THREE.Mesh(fieldGeo, fieldMat);
   field.scale.set(PITCH_LENGTH / 2 + 3, PITCH_WIDTH / 2 + 2, 1);
   field.rotation.x = -Math.PI / 2;
   scene.add(field);
 
-  const hoops = buildHoops(scene);
-  const stands = buildStands(scene);
-  const towers = buildTowers(scene);
+  const stoneParts: THREE.BufferGeometry[] = [];
+  const trimEntries: TrimEntry[] = [];
+  const clothEntries: ClothEntry[] = [];
+  const goldParts: THREE.BufferGeometry[] = [];
+  const hoops = buildHoops(scene, goldParts);
+  const stands = buildStands(scene, stoneParts, trimEntries, clothEntries);
+  const towers = buildTowers(scene, stoneParts, trimEntries, clothEntries, goldParts);
   const vista = buildVista(scene, SUN_DIR);
   const castle = buildCastle(scene, SUN_DIR);
   const crowd = buildCrowd();
   crowd.mesh.castShadow = false;
   crowd.mesh.receiveShadow = false;
-  scene.add(crowd.mesh);
-  const dragon = buildDragon(scene, SUN_DIR);
-  buildSunbeams(scene);
+  // Pass 5: crowd instances bake into the cloth mesh below (not
+  // added to the scene); crowd.update still drives excitement.
+  const dragon = buildDragon(scene, SUN_DIR, towers.flameMat, towers.flamePuff);
+  buildSunbeams(scene, towers.flameMat);
+
+  // Pass 5 merged static draws: stone (plinth+facade+tower boxes),
+  // trim (stands+towers+lanterns), cloth (banners+drapes+pennants),
+  // gold (hoops+bronze+finials) — 4 draws replacing 11.
+  const stoneMat = new THREE.MeshLambertMaterial({
+    ...lambertMaps(pbrMaps('stone', 3)),
+    vertexColors: true,
+  });
+  stoneMat.color = new THREE.Color(1.12, 1.12, 1.12);
+  const stoneMesh = new THREE.Mesh(mergeGeometries(stoneParts), stoneMat);
+  stoneMesh.frustumCulled = false;
+  stoneMesh.name = 'StadiumStone';
+  scene.add(stoneMesh);
+  // Castle stone shares this Lambert program/texture: bake its
+  // geometry in too (2.6% tint-scale diff vs castle's 1.15 is nil).
+  stoneMesh.geometry = mergeGeometries([
+    stoneMesh.geometry as THREE.BufferGeometry,
+    castle.stone.geometry as THREE.BufferGeometry,
+  ]);
+  castle.group.remove(castle.stone);
+  castle.stone = stoneMesh;
+
+  const trimMat = new THREE.MeshLambertMaterial({ vertexColors: true });
+  trimMat.color = new THREE.Color(1.18, 1.18, 1.18);
+  const trimMesh = new THREE.Mesh(bakeTrimGeometry(trimEntries), trimMat);
+  trimMesh.frustumCulled = false;
+  trimMesh.name = 'StadiumTrim';
+  scene.add(trimMesh);
+
+  // Castle lit windows bake into the same trim draw with a boosted
+  // vertex colour (Lambert-lit ≈ the old unlit amber at 180 m).
+  {
+    const winGeo = castle.windows.geometry as THREE.BufferGeometry;
+    setConstantColor(winGeo, new THREE.Color(0xffbe62).multiplyScalar(2.2));
+    trimMesh.geometry = mergeGeometries([trimMesh.geometry, winGeo]);
+    castle.group.remove(castle.windows);
+    castle.windows = trimMesh;
+  }
+
+  const clothMesh = new THREE.Mesh(
+    mergeClothCrowd(
+      bakeClothGeometry(clothEntries),
+      bakeCrowdParts(crowd.mesh, crowd.count),
+    ),
+    makeClothMaterial(houseAtlasTexture(), crowd.excitementUniform),
+  );
+  clothMesh.frustumCulled = false;
+  clothMesh.name = 'HouseCloth';
+  scene.add(clothMesh);
+
+  const goldMesh = new THREE.Mesh(mergeGeometries(goldParts), makeGoldMaterial());
+  goldMesh.frustumCulled = false;
+  goldMesh.name = 'HoopsGold';
+  hoops.add(goldMesh);
+
+  // Tower slate roofs bake into the castle roof mesh (shared slate
+  // Lambert; tower tint folded into vertex colours via ROOF_TINT).
+  if (towers.roofsParts.length > 0) {
+    const mergedRoofs = new THREE.Mesh(
+      mergeGeometries([castle.roofs.geometry as THREE.BufferGeometry, ...towers.roofsParts]),
+      castle.roofs.material as THREE.Material,
+    );
+    mergedRoofs.frustumCulled = false;
+    castle.group.remove(castle.roofs);
+    castle.group.add(mergedRoofs);
+    castle.roofs = mergedRoofs;
+  }
+
+  // Carmack hygiene: freeze every static subtree's matrix updates.
+  freezeStaticTree(field);
+  freezeStaticTree(hoops);
+  freezeStaticTree(stands.blocks);
+  freezeStaticTree(stoneMesh);
+  freezeStaticTree(trimMesh);
+  freezeStaticTree(clothMesh);
+  freezeStaticTree(towers.flames);
+  freezeStaticTree(vista.terrain.mesh);
+  freezeStaticTree(vista.terrain.water);
+  freezeStaticTree(vista.cyclorama);
+  freezeStaticTree(vista.canopy);
+  freezeStaticTree(vista.trees);
+  freezeStaticTree(castle.group);
   return {
-    field, hoops, stands, towers, vista, castle, crowd, dragon,
+    field, hoops, stands, towers: { flames: towers.flames }, vista, castle, crowd, dragon,
     update(time: number) {
       for (let i = 0; i < timeUniforms.length; i++) timeUniforms[i]!.value = time;
       crowd.update(time);

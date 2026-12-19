@@ -581,36 +581,29 @@ export function buildCastle(scene: Scene, sunDir: THREE.Vector3): CastleVisual {
   const group = new THREE.Group();
   group.name = 'HogwartsCastle';
   const stonePbr = pbrMaps('stone', 3);
-  const stoneMesh = new THREE.Mesh(
-    stoneGeo,
-    new THREE.MeshStandardMaterial({
-      ...stonePbr,
-      // Pale warm limestone tint (Pass 3): with the lighter baked
-      // STONE vertex colours the product lands on sunlit #B8A890
-      // sandstone — clearly lighter/warmer than slate and crag.
-      color: 0xffffff,
-      roughness: 1,
-      metalness: 0.02,
-      vertexColors: true,
-      envMapIntensity: 0.5,
-      emissive: 0x1c1206,
-      emissiveIntensity: 0.7,
-    }),
-  );
+  const stoneMat = new THREE.MeshLambertMaterial({
+    map: stonePbr.map,
+    normalMap: stonePbr.normalMap,
+    // Pale warm limestone tint (Pass 3): with the lighter baked
+    // STONE vertex colours the product lands on sunlit #B8A890
+    // sandstone — clearly lighter/warmer than slate and crag.
+    // Pass 5: Lambert (was Standard); 1.15x offsets the lost IBL.
+    vertexColors: true,
+    emissive: 0x1c1206,
+    emissiveIntensity: 0.7,
+  });
+  stoneMat.color = new THREE.Color(1.15, 1.15, 1.15);
+  const stoneMesh = new THREE.Mesh(stoneGeo, stoneMat);
   const slatePbr = pbrMaps('slate', 3);
-  const roofMesh = new THREE.Mesh(
-    roofGeo,
-    new THREE.MeshStandardMaterial({
-      ...slatePbr,
-      // Blue-grey slate tint: product with the dark SLATE bake sits
-      // near #364352, contrasting crisply with the pale walls.
-      color: 0xc2d2e2,
-      roughness: 0.92,
-      metalness: 0.04,
-      vertexColors: true,
-      envMapIntensity: 0.45,
-    }),
-  );
+  const roofMat = new THREE.MeshLambertMaterial({
+    map: slatePbr.map,
+    normalMap: slatePbr.normalMap,
+    // Blue-grey slate tint: product with the dark SLATE bake sits
+    // near #364352, contrasting crisply with the pale walls.
+    vertexColors: true,
+  });
+  roofMat.color = new THREE.Color(0xc2d2e2).multiplyScalar(1.15);
+  const roofMesh = new THREE.Mesh(roofGeo, roofMat);
   const windowMesh = new THREE.Mesh(
     windowGeo,
     new THREE.MeshBasicMaterial({

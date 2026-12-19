@@ -17,12 +17,13 @@ const STAND_TIERS = 4;
 // Packed sold-out density (Pass 3): 10 shoulder-to-shoulder figures
 // per 7.7 m bench (was 7 sparse pins). Funded by the cheaper 9-tri
 // hooded-cone figure below — total crowd tris stay near Pass 2.
-export const SPECTATORS_PER_BENCH = 10;
+export const SPECTATORS_PER_BENCH = 8;
 export const EXCITEMENT_DECAY_SEC = 3;
 
 export type CrowdVisual = {
   mesh: InstancedMesh;
   count: number;
+  excitementUniform: { value: number };
   setExcitement: (v: number) => void;
   update: (time: number) => void;
 };
@@ -77,8 +78,20 @@ function tintGeo(geo: THREE.BufferGeometry, shade: number): THREE.BufferGeometry
 // front. 9 triangles total vs Pass 2's 16, funding the denser pack.
 // tintGeo shades hem→apex; the GPU shader bobs upper verts (hood).
 function spectatorGeometry(): THREE.BufferGeometry {
-  const robe = new THREE.ConeGeometry(0.24, 0.78, 5, 1, true);
-  robe.translate(0, 0.39, 0);
+  // Pass 5: hand-built 4-sided apex fan (4 tris) replaces the
+  // 5-sided ConeGeometry (10 tris incl. 5 apex degenerates counted
+  // by renderer.info) — the 0.78 m hood reads identically at the
+  // 30-90 m crowd distance. ~40% fewer crowd triangles.
+  const fanPos: number[] = [0, 0.78, 0];
+  const fanIdx: number[] = [];
+  for (let k = 0; k < 4; k++) {
+    const a2 = (k / 4) * Math.PI * 2 + Math.PI / 4;
+    fanPos.push(Math.cos(a2) * 0.24, 0, Math.sin(a2) * 0.24);
+  }
+  for (let k = 0; k < 4; k++) fanIdx.push(0, 1 + ((k + 1) % 4), 1 + k);
+  const robe = new THREE.BufferGeometry();
+  robe.setAttribute('position', new THREE.BufferAttribute(new Float32Array(fanPos), 3));
+  robe.setIndex(fanIdx);
   robe.computeVertexNormals();
   const head = new THREE.TetrahedronGeometry(0.12);
   head.rotateX(0.5);
@@ -103,14 +116,11 @@ function lerpHex(a: number, b: number, t: number, out: THREE.Color): THREE.Color
 function makeCrowdMaterial(
   uTime: { value: number },
   uExcitement: { value: number },
-): THREE.MeshStandardMaterial {
-  const mat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    roughness: 0.88,
-    metalness: 0.06,
+): THREE.MeshLambertMaterial {
+  const mat = new THREE.MeshLambertMaterial({
     vertexColors: true,
-    envMapIntensity: 0.28,
   });
+  mat.color = new THREE.Color(1.1, 1.1, 1.1);
   mat.onBeforeCompile = (shader) => {
     shader.uniforms['uTime'] = uTime;
     shader.uniforms['uExcitement'] = uExcitement;
@@ -230,6 +240,7 @@ export function buildCrowd(): CrowdVisual {
   return {
     mesh,
     count: n,
+    excitementUniform: uExcitement,
     setExcitement(v: number) {
       uExcitement.value = v < 0 ? 0 : v > 1 ? 1 : v;
     },

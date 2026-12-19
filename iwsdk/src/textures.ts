@@ -7,30 +7,89 @@
 
 import * as THREE from '@iwsdk/core';
 import type { Texture } from '@iwsdk/core';
+import { KTX2Loader } from 'three/examples/jsm/loaders/KTX2Loader.js';
 
 export function assetUrl(rel: string): string {
   const base = import.meta.env.BASE_URL || './';
   return new URL(rel, new URL(base, window.location.href)).href;
 }
 
-const loader = new THREE.TextureLoader();
 const cache = new Map<string, Texture>();
+
+// Singleton KTX2 loader (Pass 5): hardware ASTC on Quest 2 / BC7 on
+// desktop via the Basis Universal transcoder in public/basis/.
+// initTextureLoader must run before any pbrMaps()/sky load.
+let ktx2Loader: KTX2Loader | null = null;
+
+export function initTextureLoader(renderer: THREE.WebGLRenderer): void {
+  if (ktx2Loader) return;
+  ktx2Loader = new KTX2Loader();
+  ktx2Loader.setTranscoderPath(assetUrl('basis/'));
+  ktx2Loader.detectSupport(renderer);
+  for (const p of pendingTex.splice(0)) startKtx2Load(p.file, p.srgb, p.repeat, p.placeholder);
+}
+
+export function getKtx2Loader(): KTX2Loader | null {
+  return ktx2Loader;
+}
+
+function applyTexParams(t: Texture, srgb: boolean, repeat: number): void {
+  t.wrapS = THREE.RepeatWrapping;
+  t.wrapT = THREE.RepeatWrapping;
+  t.repeat.set(repeat, repeat);
+  t.anisotropy = 4;
+  t.minFilter = THREE.LinearMipmapLinearFilter;
+  t.magFilter = THREE.LinearFilter;
+  t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+}
+
+type PendingTex = { file: string; srgb: boolean; repeat: number; placeholder: THREE.CompressedTexture };
+const pendingTex: PendingTex[] = [];
+
+function startKtx2Load(file: string, srgb: boolean, repeat: number, placeholder: THREE.CompressedTexture): void {
+  if (!ktx2Loader) {
+    pendingTex.push({ file, srgb, repeat, placeholder });
+    return;
+  }
+  ktx2Loader.load(
+    assetUrl(file),
+    (parsed) => {
+      placeholder.image = parsed.image;
+      placeholder.mipmaps = parsed.mipmaps;
+      placeholder.format = parsed.format;
+      placeholder.type = parsed.type;
+      placeholder.internalFormat = parsed.internalFormat;
+      placeholder.premultiplyAlpha = parsed.premultiplyAlpha;
+      placeholder.generateMipmaps = false;
+      // Re-apply tiling/colorSpace AFTER the async transcode so the
+      // uploaded texture always carries our repeat + sRGB/Linear state.
+      placeholder.minFilter = parsed.mipmaps.length === 1
+        ? THREE.LinearFilter
+        : THREE.LinearMipmapLinearFilter;
+      placeholder.magFilter = THREE.LinearFilter;
+      applyTexParams(placeholder, srgb, repeat);
+      if (parsed.mipmaps.length === 1) placeholder.minFilter = THREE.LinearFilter;
+      placeholder.needsUpdate = true;
+    },
+    undefined,
+    () => { /* leave placeholder empty; no fallback asset ships */ },
+  );
+}
 
 function tex(file: string, srgb: boolean, repeat: number): Texture {
   const key = `${file}|${srgb ? 1 : 0}|${repeat}`;
   const hit = cache.get(key);
   if (hit) return hit;
-  const t = loader.load(assetUrl(file));
-  t.wrapS = THREE.RepeatWrapping;
-  t.wrapT = THREE.RepeatWrapping;
-  t.repeat.set(repeat, repeat);
-  t.anisotropy = 4;
-  t.generateMipmaps = true;
-  t.minFilter = THREE.LinearMipmapLinearFilter;
-  t.magFilter = THREE.LinearFilter;
-  if (srgb) t.colorSpace = THREE.SRGBColorSpace;
-  cache.set(key, t);
-  return t;
+  // KTX2Loader.load is async-only (returns void, parsed texture arrives
+  // in onLoad), so hand materials a placeholder CompressedTexture now
+  // and copy the parsed mipmaps/format into it when transcoding lands.
+  // Loads requested before initTextureLoader queue and flush on init.
+  const placeholder = new THREE.CompressedTexture([], 1, 1);
+  placeholder.generateMipmaps = false;
+  applyTexParams(placeholder, srgb, repeat);
+  cache.set(key, placeholder);
+  startKtx2Load(file, srgb, repeat, placeholder);
+  return placeholder;
 }
 
 export type PbrMaps = {
@@ -52,16 +111,16 @@ export function pbrMaps(
   opts: { albedo?: boolean; roughness?: boolean } = {},
 ): PbrMaps {
   const out: PbrMaps = {
-    normalMap: tex(`assets/${name}_normal_512.webp`, false, repeat),
+    normalMap: tex(`assets/${name}_normal_512.ktx2`, false, repeat),
   };
   if (opts.albedo !== false && name !== 'leather') {
-    out.map = tex(`assets/${name}_albedo_512.webp`, true, repeat);
+    out.map = tex(`assets/${name}_albedo_512.ktx2`, true, repeat);
   }
   if (opts.roughness !== false) {
-    out.roughnessMap = tex(`assets/${name}_rough_512.webp`, false, repeat);
+    out.roughnessMap = tex(`assets/${name}_rough_512.ktx2`, false, repeat);
   }
   if (withMetal) {
-    out.metalnessMap = tex(`assets/${name}_metal_512.webp`, false, repeat);
+    out.metalnessMap = tex(`assets/${name}_metal_512.ktx2`, false, repeat);
   }
   return out;
 }
@@ -447,14 +506,16 @@ export function canopyTexture(): Texture {
   return t;
 }
 
-export function skyTexture(): Texture {
+export async function skyTextureKtx2(): Promise<Texture> {
   const key = 'sky-hdri';
   const hit = cache.get(key);
   if (hit) return hit;
-  const t = loader.load(assetUrl('assets/sky-golden-hour_2048x1024.webp'));
+  if (!ktx2Loader) throw new Error('KTX2 loader not initialized');
+  const t: Texture = await ktx2Loader.loadAsync(assetUrl('assets/sky-golden-hour_2048x1024.ktx2'));
   t.mapping = THREE.EquirectangularReflectionMapping;
   t.colorSpace = THREE.SRGBColorSpace;
   t.anisotropy = 4;
   cache.set(key, t);
   return t;
 }
+

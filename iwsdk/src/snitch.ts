@@ -4,7 +4,7 @@
 // are preallocated; updating them allocates nothing per frame.
 
 import * as THREE from '@iwsdk/core';
-import type { Group, Line, Points } from '@iwsdk/core';
+import type { Group, Points } from '@iwsdk/core';
 import type { Vec3Like } from './flight.js';
 import { pbrMaps } from './textures.js';
 
@@ -26,99 +26,239 @@ const TRAIL_POINTS = 26;
 const BURST_COUNT = 70;
 const BURST_LIFE = 0.9;
 
-function makeGlowTexture() {
-  const canvas = document.createElement('canvas');
-  canvas.width = 128;
-  canvas.height = 128;
-  const ctx = canvas.getContext('2d')!;
-  const gradient = ctx.createRadialGradient(64, 64, 0, 64, 64, 64);
-  gradient.addColorStop(0, 'rgba(255, 240, 200, 0.9)');
-  gradient.addColorStop(0.3, 'rgba(255, 215, 120, 0.4)');
-  gradient.addColorStop(1, 'rgba(255, 200, 90, 0)');
-  ctx.fillStyle = gradient;
-  ctx.fillRect(0, 0, 128, 128);
-  const texture = new THREE.CanvasTexture(canvas);
-  texture.colorSpace = THREE.SRGBColorSpace;
-  texture.generateMipmaps = true;
-  texture.minFilter = THREE.LinearMipmapLinearFilter;
-  texture.magFilter = THREE.LinearFilter;
-  texture.anisotropy = 4;
-  return texture;
-}
-
 // Build the snitch group. Returns refs plus update helpers; the caller
 // drives position from snitch-ai.js state.
-export function buildSnitch(): { group: Group; trail: Line; burst: Points; update: (pos: Vec3Like, dt: number, time: number, camPos?: Vec3Like) => void; triggerBurst: (pos: Vec3Like) => void; resetTrail: (pos: Vec3Like) => void } {
+export function buildSnitch(): { group: Group; trail: Group; burst: Points; update: (pos: Vec3Like, dt: number, time: number, camPos?: Vec3Like) => void; triggerBurst: (pos: Vec3Like) => void; resetTrail: (pos: Vec3Like) => void } {
   const group = new THREE.Group();
 
   // Walnut-like body: squashed sphere with a fine equatorial groove
   // (a thin darker torus hugging the equator), gold with a soft glow.
+  // Pass 5: body + groove merge into ONE mesh (groove tint baked as
+  // vertex colour ratio vs the body gold) — one draw saved.
+  const mergeParts = (parts: THREE.BufferGeometry[]): THREE.BufferGeometry => {
+    let total = 0;
+    const flat: THREE.BufferGeometry[] = [];
+    for (const p of parts) {
+      const g = p.index ? p.toNonIndexed() : p;
+      flat.push(g);
+      total += (g.attributes.position as THREE.BufferAttribute).count;
+    }
+    const pos = new Float32Array(total * 3);
+    const nor = new Float32Array(total * 3);
+    const uv = new Float32Array(total * 2);
+    const col = new Float32Array(total * 3);
+    let off = 0;
+    for (const g of flat) {
+      const n = (g.attributes.position as THREE.BufferAttribute).count;
+      pos.set((g.attributes.position as THREE.BufferAttribute).array as Float32Array, off * 3);
+      nor.set((g.attributes.normal as THREE.BufferAttribute).array as Float32Array, off * 3);
+      const ua = g.attributes.uv as THREE.BufferAttribute | undefined;
+      if (ua) uv.set(ua.array as Float32Array, off * 2);
+      const ca = g.attributes.color as THREE.BufferAttribute | undefined;
+      if (ca) col.set(ca.array as Float32Array, off * 3);
+      else col.fill(1, off * 3, (off + n) * 3);
+      off += n;
+    }
+    const out = new THREE.BufferGeometry();
+    out.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    out.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+    out.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+    out.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    return out;
+  };
+  const tintConst = (geo: THREE.BufferGeometry, r: number, g: number, b: number): THREE.BufferGeometry => {
+    const n = (geo.attributes.position as THREE.BufferAttribute).count;
+    const col = new Float32Array(n * 3);
+    for (let i = 0; i < n; i++) {
+      col[i * 3] = r;
+      col[i * 3 + 1] = g;
+      col[i * 3 + 2] = b;
+    }
+    geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    return geo;
+  };
   const bodyGeo = new THREE.SphereGeometry(SNITCH_RADIUS, 24, 18);
   bodyGeo.scale(1, 0.8, 1);
+  const grooveGeo = new THREE.TorusGeometry(SNITCH_RADIUS * 0.99, 0.004, 6, 24);
+  grooveGeo.applyMatrix4(new THREE.Matrix4().compose(
+    new THREE.Vector3(0, 0, 0),
+    new THREE.Quaternion().setFromEuler(new THREE.Euler(Math.PI / 2, 0, 0)),
+    new THREE.Vector3(1, 1, 0.8),
+  ));
   const body = new THREE.Mesh(
-    bodyGeo,
+    mergeParts([
+      tintConst(bodyGeo, 1, 1, 1),
+      tintConst(grooveGeo, 0.62, 0.64, 0.52),
+    ]),
     new THREE.MeshStandardMaterial({
       ...pbrMaps('metal', 1, true),
       color: 0xe0aa3e,
       metalness: 1.0,
       roughness: 0.34,
+      vertexColors: true,
       envMapIntensity: 1.5,
       emissive: 0x8a6508,
       emissiveIntensity: 0.32,
     })
   );
   group.add(body);
-  const groove = new THREE.Mesh(
-    new THREE.TorusGeometry(SNITCH_RADIUS * 0.99, 0.004, 6, 24),
-    new THREE.MeshStandardMaterial({
-      color: 0x8a6d1f, metalness: 1, roughness: 0.28, envMapIntensity: 1.2,
-    })
-  );
-  groove.rotation.x = Math.PI / 2;
-  groove.scale.set(1, 1, 0.8);
-  group.add(groove);
 
-  // Wings: planes pivoted at the body so rotation.z flaps them.
+  // Wings + glow + trail in ONE mesh (Pass 5): per-vertex aMode
+  // selects wing flap (0, rotated about each root pivot — identical
+  // to the old per-mesh rotation.z pair), trail ribbon passthrough
+  // (1, CPU ribbon from the ring buffer), or view-space glow
+  // billboard (2, radial falloff in the fragment shader, replacing
+  // the old Sprite + canvas glow texture at equal apparent size).
+  const flapUniform = { value: 0 };
+  const glowScaleUniform = { value: GLOW_BASE_SCALE };
   const wingMat = new THREE.MeshBasicMaterial({
     color: 0xeef2f8,
     transparent: true,
     opacity: 0.95,
     side: THREE.DoubleSide,
     depthWrite: false,
+    vertexColors: true,
   });
+  wingMat.defines = { USE_UV: '' };
+  wingMat.onBeforeCompile = (shader) => {
+    shader.uniforms['uFlap'] = flapUniform;
+    shader.uniforms['uGlowScale'] = glowScaleUniform;
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nuniform float uFlap;\nuniform float uGlowScale;\nattribute float aMode;\nvarying float vMode;')
+      .replace('#include <begin_vertex>', [
+        '#include <begin_vertex>',
+        '  vMode = aMode;',
+        '  if (aMode > 1.5) {',
+        '    vec3 rightV = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);',
+        '    vec3 upV = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);',
+        '    transformed = (rightV * position.x + upV * position.y) * uGlowScale;',
+        '  } else if (aMode < 0.5) {',
+        '    float sgn = sign(transformed.x);',
+        '    float px = sgn * 0.03;',
+        '    float ang = sgn * (0.35 + uFlap);',
+        '    float ca = cos(ang); float sa = sin(ang);',
+        '    vec2 rel = transformed.xy - vec2(px, 0.028);',
+        '    transformed.xy = vec2(px, 0.028) + vec2(rel.x * ca - rel.y * sa, rel.x * sa + rel.y * ca);',
+        '  }',
+      ].join('\n'));
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying float vMode;')
+      .replace('#include <color_fragment>', [
+        '#include <color_fragment>',
+        '  if (vMode > 1.5) {',
+        '    vec2 gc = vUv - 0.5;',
+        '    float fall = exp(-dot(gc, gc) * 12.8);',
+        '    diffuseColor.a *= fall * 0.9;',
+        '    diffuseColor.rgb *= 1.6;',
+        '  }',
+      ].join('\n'));
+  };
+  wingMat.customProgramCacheKey = () => 'quest-snitch-fx-v1';
   const wingGeo = new THREE.PlaneGeometry(0.34, 0.115);
-  wingGeo.scale(1, 1, 1);
   wingGeo.translate(0.17, 0, 0); // pivot at the inner edge
-  const wingL = new THREE.Mesh(wingGeo, wingMat);
-  wingL.position.set(-0.03, 0.028, 0);
-  const wingR = new THREE.Mesh(wingGeo, wingMat);
-  wingR.position.set(0.03, 0.028, 0);
-  wingR.scale.x = -1;
-  group.add(wingL);
-  group.add(wingR);
-
-  const glow = new THREE.Sprite(
-    new THREE.SpriteMaterial({
-      map: makeGlowTexture(),
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      transparent: true,
-      opacity: 0.8,
-    })
-  );
-  glow.scale.set(GLOW_BASE_SCALE, GLOW_BASE_SCALE, 1);
-  group.add(glow);
-
-  // Trail: a line strip over a preallocated ring of recent positions.
-  // Sampled every TRAIL_INTERVAL seconds by the caller via pushTrail.
+  const wingGeoL = wingGeo.clone();
+  wingGeoL.translate(-0.03, 0.028, 0);
+  const wingGeoR = wingGeo.clone();
+  wingGeoR.applyMatrix4(new THREE.Matrix4().compose(
+    new THREE.Vector3(0.03, 0.028, 0),
+    new THREE.Quaternion(),
+    new THREE.Vector3(-1, 1, 1),
+  ));
+  // Assemble wings (static) + glow quad (static) + trail ribbon
+  // (dynamic positions, group-local) into one indexed geometry.
+  const fxPos: number[] = [];
+  const fxUv: number[] = [];
+  const fxCol: number[] = [];
+  const fxMode: number[] = [];
+  const fxIdx: number[] = [];
+  const pushFlat = (geo: THREE.BufferGeometry, r: number, g: number, b: number, a: number, mode: number) => {
+    const flat = geo.index ? geo.toNonIndexed() : geo;
+    const pa = flat.attributes.position as THREE.BufferAttribute;
+    const ua = flat.attributes.uv as THREE.BufferAttribute;
+    const base = fxPos.length / 3;
+    for (let i = 0; i < pa.count; i++) {
+      fxPos.push(pa.getX(i), pa.getY(i), pa.getZ(i));
+      fxUv.push(ua.getX(i), ua.getY(i));
+      fxCol.push(r, g, b, a);
+      fxMode.push(mode);
+    }
+    for (let i = 0; i < pa.count; i++) fxIdx.push(base + i);
+  };
+  pushFlat(wingGeoL, 1, 1, 1, 0.95, 0);
+  pushFlat(wingGeoR, 1, 1, 1, 0.95, 0);
+  {
+    const base = fxPos.length / 3;
+    const quad: [number, number][] = [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]];
+    for (const [qx, qy] of quad) {
+      fxPos.push(qx, qy, 0);
+      fxUv.push(qx + 0.5, qy + 0.5);
+      fxCol.push(1.15, 0.97, 0.61, 1);
+      fxMode.push(2);
+    }
+    fxIdx.push(base, base + 1, base + 2, base, base + 2, base + 3);
+  }
+  const trailBaseVert = fxPos.length / 3;
+  for (let i = 0; i < TRAIL_POINTS * 2; i++) {
+    fxPos.push(0, 0, 0);
+    fxUv.push(0, 0);
+    fxCol.push(1.15, 0.9, 0.42, 0.9);
+    fxMode.push(1);
+  }
+  for (let i = 0; i < TRAIL_POINTS - 1; i++) {
+    const a = trailBaseVert + i * 2;
+    fxIdx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
+  }
+  const fxGeo = new THREE.BufferGeometry();
+  const fxPosArr = new Float32Array(fxPos);
+  fxGeo.setAttribute('position', new THREE.BufferAttribute(fxPosArr, 3).setUsage(THREE.DynamicDrawUsage));
+  fxGeo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(fxUv), 2));
+  fxGeo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(fxCol), 4));
+  fxGeo.setAttribute('aMode', new THREE.BufferAttribute(new Float32Array(fxMode), 1));
+  fxGeo.setIndex(fxIdx);
+  const wings = new THREE.Mesh(fxGeo, wingMat);
+  wings.frustumCulled = false;
+  wings.renderOrder = 8;
+  group.add(wings);
+  // Trail ring (world positions, sampled on a timer). The returned
+  // `trail` aliases the group: game code adds it to the scene and
+  // toggles its visibility together with the group.
+  const trail = group;
   const trailPos = new Float32Array(TRAIL_POINTS * 3);
-  const trailGeo = new THREE.BufferGeometry();
-  trailGeo.setAttribute('position', new THREE.BufferAttribute(trailPos, 3));
-  const trail = new THREE.Line(
-    trailGeo,
-    new THREE.LineBasicMaterial({ color: 0xffe9a8, transparent: true, opacity: 0.9 })
-  );
-  trail.frustumCulled = false;
+  const trailScratch = new THREE.Vector3();
+  const trailDir = new THREE.Vector3();
+  const trailView = new THREE.Vector3();
+  const trailSide = new THREE.Vector3();
+  function rebuildTrailRibbon(pos: Vec3Like, camPos?: Vec3Like): void {
+    group.updateMatrixWorld();
+    if (camPos) trailView.set(pos.x - camPos.x, pos.y - camPos.y, pos.z - camPos.z);
+    else trailView.set(0, 0, 1);
+    if (trailView.lengthSq() < 1e-8) trailView.set(0, 0, 1);
+    trailView.normalize();
+    for (let i = 0; i < TRAIL_POINTS; i++) {
+      const o = i * 3;
+      const op = Math.max(0, i - 1) * 3;
+      const on = Math.min(TRAIL_POINTS - 1, i + 1) * 3;
+      trailDir.set(trailPos[on]! - trailPos[op]!, trailPos[on + 1]! - trailPos[op + 1]!, trailPos[on + 2]! - trailPos[op + 2]!);
+      trailSide.crossVectors(trailDir, trailView);
+      if (trailSide.lengthSq() < 1e-10) trailSide.set(0, 1, 0);
+      trailSide.normalize();
+      const halfW = 0.011 * Math.pow(i / (TRAIL_POINTS - 1), 0.6);
+      for (let s = 0; s < 2; s++) {
+        const sgn = s === 0 ? -1 : 1;
+        trailScratch.set(
+          trailPos[o]! + trailSide.x * halfW * sgn,
+          trailPos[o + 1]! + trailSide.y * halfW * sgn,
+          trailPos[o + 2]! + trailSide.z * halfW * sgn,
+        );
+        group.worldToLocal(trailScratch);
+        const vo = (trailBaseVert + i * 2 + s) * 3;
+        fxPosArr[vo] = trailScratch.x;
+        fxPosArr[vo + 1] = trailScratch.y;
+        fxPosArr[vo + 2] = trailScratch.z;
+      }
+    }
+    (fxGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+  }
 
   // Burst particles: preallocated points, hidden until triggered.
   const burstPos = new Float32Array(BURST_COUNT * 3);
@@ -137,6 +277,7 @@ export function buildSnitch(): { group: Group; trail: Line; burst: Points; updat
     })
   );
   burst.frustumCulled = false;
+  burst.renderOrder = 8;
   burst.visible = false;
 
   let trailTimer = 0;
@@ -154,11 +295,9 @@ export function buildSnitch(): { group: Group; trail: Line; burst: Points; updat
       const dy = pos.y - camPos.y;
       const dz = pos.z - camPos.z;
       const s = glowScaleForDistance(Math.hypot(dx, dy, dz));
-      glow.scale.set(s, s, 1);
+      glowScaleUniform.value = s;
     }
-    const flap = Math.sin(time * 55) * 0.85;
-    wingL.rotation.z = 0.35 + flap;
-    wingR.rotation.z = -0.35 - flap;
+    flapUniform.value = Math.sin(time * 55) * 0.85;
 
     trailTimer -= dt;
     if (trailTimer <= 0) {
@@ -168,7 +307,7 @@ export function buildSnitch(): { group: Group; trail: Line; burst: Points; updat
       trailPos[o] = pos.x;
       trailPos[o + 1] = pos.y;
       trailPos[o + 2] = pos.z;
-      (trailGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+      rebuildTrailRibbon(pos, camPos);
     }
 
     if (burstAge < BURST_LIFE) {
@@ -216,7 +355,7 @@ export function buildSnitch(): { group: Group; trail: Line; burst: Points; updat
       trailPos[o + 1] = pos.y;
       trailPos[o + 2] = pos.z;
     }
-    (trailGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+    rebuildTrailRibbon(pos);
   }
   resetTrail(group.position);
 

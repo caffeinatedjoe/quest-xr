@@ -238,10 +238,11 @@ export function buildAiPlayers(): { group: Group; update: (t: number) => void } 
   // ONE rider mesh (perf gate): robe/cape parts take the House
   // instance tint; broom/head parts (colour alpha = 1) override with
   // their absolute vertex colour in the fragment shader.
-  const riderMat = new THREE.MeshStandardMaterial({
-    vertexColors: true, roughness: 0.88, metalness: 0.02,
-    side: THREE.DoubleSide, envMapIntensity: 0.22,
+  const riderMat = new THREE.MeshLambertMaterial({
+    vertexColors: true,
+    side: THREE.DoubleSide,
   });
+  riderMat.color = new THREE.Color(1.15, 1.15, 1.15);
   riderMat.onBeforeCompile = (shader) => {
     shader.vertexShader = shader.vertexShader
       .replace(
@@ -286,10 +287,14 @@ export function buildAiPlayers(): { group: Group; update: (t: number) => void } 
   if (trails.instanceColor) trails.instanceColor.needsUpdate = true;
   group.add(riders, trails);
 
-  const quaffle = new THREE.Mesh(
-    new THREE.SphereGeometry(0.14, 14, 10),
-    new THREE.MeshStandardMaterial({ color: 0x8c2f22, roughness: 0.7 }),
-  );
+  const quaffleMat = new THREE.MeshLambertMaterial({ vertexColors: true });
+  quaffleMat.color = new THREE.Color(0x8c2f22).multiplyScalar(1.2);
+  const quaffleGeo = new THREE.SphereGeometry(0.14, 12, 9);
+  {
+    const n = (quaffleGeo.attributes.position as THREE.BufferAttribute).count;
+    quaffleGeo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(n * 3).fill(1), 3));
+  }
+  const quaffle = new THREE.Mesh(quaffleGeo, quaffleMat);
   group.add(quaffle);
 
   const dummy = new THREE.Object3D();
