@@ -32,6 +32,9 @@ const CANVAS_TEXTURES = [
   [128, 128], // snitch glow
   [256, 256], // comfort vignette
   [512, 128], // broom wood grain (hero ash/mahogany)
+  [1024, 1024], // terrain macro Highlands bake (Pass 4)
+  [2048, 512], // cyclorama panorama atlas (Pass 4)
+  [512, 512], // conifer canopy for forest mounds (Pass 4)
   // Removed in visual overhaul: stand wood / tower stone / castle stone /
   // highland backdrop canvas textures — replaced by CC0 image PBR below.
 ];
@@ -43,8 +46,9 @@ const IMAGE_TEXTURES = [];
   const dir = 'public/assets';
   const files = existsSync(dir) ? readdirSync(dir).filter((f) => /\.(webp|jpe?g|png)$/i.test(f)) : [];
   for (const f of files) {
-    // Grass albedo is no longer uploaded (terrain is vertex-colour
-    // only since Pass 3); grass normal/rough ship once (pitch r18).
+    // Grass albedo is never uploaded (terrain uses the baked macro
+    // canvas + tiled grass detail normal since Pass 4); the scan
+    // still counts the file set below once per shipped image.
     if (f === 'grass_albedo_512.webp') continue;
     const sky = f.includes('2048x1024');
     IMAGE_TEXTURES.push(sky ? [2048, 1024] : [512, 512]);

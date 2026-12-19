@@ -2,9 +2,15 @@
 // flat/sunk under the stadium bowl, rising to heather hills, craggy
 // ridges, a castle crag and a distant loch, out to a fog-blended horizon
 // skirt. Every tree, rock and the castle seat on terrainHeight(x,z).
+// Pass 4: the surface is a baked 1024x1024 world-space macro map
+// (biomes + analytical hillshade + contact AO + gravel road baked
+// in, road mesh deleted) over a tiled grass detail normal; static
+// rocks merge into the terrain draw; a vertex-alpha valley mist
+// ribbon hovers over the loch basin. Net exterior draws:
+// terrain+rocks, water, mist = 3 mono (road/rock draws reclaimed).
 
 import * as THREE from '@iwsdk/core';
-import type { Scene, Mesh, InstancedMesh } from '@iwsdk/core';
+import type { Scene, Mesh } from '@iwsdk/core';
 import { CASTLE_ANCHOR } from './vista.js';
 import { pbrMaps } from './textures.js';
 
@@ -118,7 +124,66 @@ export function terrainHeight(x: number, z: number): number {
   return h;
 }
 
-export type TerrainVisual = { mesh: Mesh; water: Mesh; rocks: InstancedMesh; road: Mesh };
+export type TerrainVisual = {
+  mesh: Mesh;
+  water: Mesh;
+  mist: Mesh;
+  update: (time: number) => void;
+};
+
+// ---------------------------------------------------------------------------
+// Shared exterior layout (single source of truth for the terrain bake,
+// the canopy mounds in vista.ts and hero-tree placement): castle
+// approach road control points, viaduct pier ground positions, and
+// the Forbidden Forest canopy mound centres blanketing the flanking
+// hillsides north/east/west of the stadium (clear of the castle
+// valley corridor, the loch basin and the road itself).
+export const ROAD_CTRL: [number, number][] = [
+  [18, -38], [27, -62], [24, -88], [34, -108], [44, -122],
+];
+
+export type ForestMound = { x: number; z: number; r: number; h: number; seed: number };
+
+export const FOREST_MOUNDS: ForestMound[] = [
+  { x: -128, z: -98, r: 40, h: 8, seed: 1.7 },
+  { x: -178, z: -52, r: 44, h: 9, seed: 4.2 },
+  { x: 158, z: -108, r: 42, h: 8, seed: 2.9 },
+  { x: 200, z: 80, r: 46, h: 9, seed: 6.1 },
+  { x: -200, z: 36, r: 44, h: 9, seed: 3.3 },
+  { x: -300, z: 118, r: 55, h: 11, seed: 8.4 },
+  { x: 258, z: 218, r: 52, h: 10, seed: 5.5 },
+  { x: -60, z: -300, r: 58, h: 12, seed: 9.2 },
+  { x: 95, z: -315, r: 55, h: 11, seed: 7.7 },
+  { x: -258, z: -138, r: 50, h: 10, seed: 2.3 },
+  { x: 122, z: 118, r: 40, h: 8, seed: 4.8 },
+  { x: -72, z: 140, r: 42, h: 8, seed: 6.9 },
+  { x: 298, z: -150, r: 52, h: 10, seed: 1.1 },
+];
+
+// Viaduct pier ground positions (same quadratic bezier as castle.ts):
+// contact AO in the bake grounds every footing into the hillside.
+// Lazy: terrain.ts and vista.ts import each other (CASTLE_ANCHOR),
+// so this must not read the anchor during module evaluation (TDZ).
+let viaductPiersCache: { x: number; z: number }[] | null = null;
+export function viaductPiers(): { x: number; z: number }[] {
+  if (viaductPiersCache) return viaductPiersCache;
+  const ax = CASTLE_ANCHOR.x;
+  const az = CASTLE_ANCHOR.z;
+  const p0: [number, number] = [ax - 56, az + 68];
+  const p1: [number, number] = [ax - 42, az + 36];
+  const p2: [number, number] = [ax - 10, az + 13];
+  const out: { x: number; z: number }[] = [];
+  for (let i = 0; i <= 8; i++) {
+    const t = i / 8;
+    const u = 1 - t;
+    out.push({
+      x: u * u * p0[0] + 2 * u * t * p1[0] + t * t * p2[0],
+      z: u * u * p0[1] + 2 * u * t * p1[1] + t * t * p2[1],
+    });
+  }
+  viaductPiersCache = out;
+  return out;
+}
 
 // Non-uniform radial tessellation (Pass 2 budget reclaim): rings are
 // ~7–9 m apart beside the stadium where the new close-in relief needs
@@ -191,119 +256,220 @@ function buildTerrainGeometry(): THREE.BufferGeometry {
   return geo;
 }
 
-export function buildTerrain(scene: Scene, sunDir: THREE.Vector3): TerrainVisual {
-  const geo = buildTerrainGeometry();
-  const pos = geo.attributes.position as THREE.BufferAttribute;
-  const nor = geo.attributes.normal as THREE.BufferAttribute;
-  const col = new Float32Array(pos.count * 3);
-  // Scottish Highlands palette (richly zoned — no pale sand tones):
-  // vibrant emerald meadow hugging the stadium, dark mossy valleys,
-  // deep heather-purple and golden-bracken moor on the mid-slopes,
-  // cool charcoal-slate rock on steep/high ground. `warm` is only a
-  // subtle golden-hour rim on sun-facing ridges, never a wash.
-  const grass = new THREE.Color(0x4d7a3c);
-  const meadow = new THREE.Color(0x66984e);
-  const valley = new THREE.Color(0x39543c);
-  const heather = new THREE.Color(0x74466a);
-  const heatherBrown = new THREE.Color(0x6a5138);
-  const bracken = new THREE.Color(0xa88448);
-  const moss = new THREE.Color(0x46683c);
-  const rock = new THREE.Color(0x59616b);
-  const rockLight = new THREE.Color(0x7a848e);
-  const warm = new THREE.Color(0xb08a52);
-  const tmp = new THREE.Color();
-  const tmp2 = new THREE.Color();
-  const N = new THREE.Vector3();
-  for (let i = 0; i < pos.count; i++) {
-    const x = pos.getX(i);
-    const y = pos.getY(i);
-    const z = pos.getZ(i);
-    const r = Math.hypot(x, z);
-    N.set(nor.getX(i), nor.getY(i), nor.getZ(i));
-    const slope = 1 - Math.max(0, N.y);
-    const ndl = Math.max(0, N.dot(sunDir));
-    const n = fbm(x * 0.02 + 9, z * 0.02);
-    const n2 = fbm(x * 0.09 - 4, z * 0.09 + 7);
-    const n3 = fbm(x * 0.035 - 11, z * 0.035 + 3);
-    tmp.copy(grass).lerp(moss, n);
-    // Vibrant mossy emerald meadow on the embankments hugging the
-    // stadium apron — the lush foreground the bowl sits in.
-    tmp.lerp(meadow, (1 - smoothstep(95, 175, r)) * smoothstep(84, 100, r) * 0.55);
-    // Dark emerald valley floors (the shadowed glens between hills).
-    const valleyK = (1 - smoothstep(0, 11, y)) * smoothstep(95, 170, r);
-    if (valleyK > 0) tmp.lerp(valley, valleyK * 0.6);
-    // Heather moor patches on the mid-slopes (deep purple-brown,
-    // with golden bracken and browner dry-grass patches breaking the
-    // pattern up so no slope reads as one flat wash).
-    const moor = smoothstep(95, 165, r) * smoothstep(-2, 6, y) * (1 - smoothstep(26, 42, y));
-    if (n2 > 0.52) tmp.lerp(heather, Math.min(0.8, (n2 - 0.52) * 2.8) * moor);
-    if (n3 > 0.60) tmp.lerp(bracken, Math.min(0.55, (n3 - 0.60) * 3.0) * moor * (1 - slope * 2));
-    if (n3 > 0.72) tmp.lerp(heatherBrown, Math.min(0.3, (n3 - 0.72) * 2.4) * moor);
-    // Cool charcoal-slate rock wherever the ground steepens or rises
-    // to the ridges — replaces the old warm-brown rock colour.
-    if (slope > 0.1) tmp.lerp(rock, Math.min(0.88, (slope - 0.1) / 0.5));
-    if (y > 24) tmp.lerp(tmp2.copy(rock).lerp(rockLight, n), Math.min(0.85, (y - 24) / 38));
-    // Golden-hour rim: only sun-facing, sloping ridge faces catch it.
-    tmp.lerp(warm, ndl * Math.min(1, slope * 2.2) * smoothstep(22, 40, y) * 0.1);
-    // Baked crevice AO in gullies / on the flat stadium apron ring,
-    // plus low-frequency patch darkening so slopes never read smooth.
-    const crev = N.y < 0.6 ? 0.55 : 1;
-    const patch = 0.82 + 0.36 * n2;
-    const ao = (0.72 + 0.28 * Math.min(1, Math.max(0, y + 0.45) / 6)) * crev * patch;
-    col[i * 3] = tmp.r * ao;
-    col[i * 3 + 1] = tmp.g * ao;
-    col[i * 3 + 2] = tmp.b * ao;
+const WORLD_SPAN = 1560; // matches buildTerrainGeometry UV mapping
+
+// Baked 1024x1024 macro Highlands map (Pass 4 Layer 2): biome albedo
+// + analytical directional hillshade + contact AO + the winding
+// gravel approach road, all computed from terrainHeight at startup.
+// A coarse 256x256 world grid (heights, gradient, hillshade, biome
+// noise fields, AO) is bilinearly sampled per pixel; the road is
+// stamped per-pixel from the exact curve for a crisp ~3px ribbon.
+function buildTerrainMacroTexture(sunDir: THREE.Vector3): THREE.Texture {
+  const RES = 1024;
+  const GN = 256;
+  const cell = WORLD_SPAN / GN;
+  const gh = new Float32Array(GN * GN);
+  const ggrad = new Float32Array(GN * GN);
+  const gndl = new Float32Array(GN * GN);
+  const gmoss = new Float32Array(GN * GN);
+  const gheath = new Float32Array(GN * GN);
+  const gbrack = new Float32Array(GN * GN);
+  const gao = new Float32Array(GN * GN);
+  const cellAt = (i: number) => -WORLD_SPAN / 2 + (i + 0.5) * cell;
+  for (let j = 0; j < GN; j++) {
+    for (let i = 0; i < GN; i++) {
+      const x = cellAt(i);
+      const z = cellAt(j);
+      gh[j * GN + i] = terrainHeight(x, z);
+      gmoss[j * GN + i] = fbm(x * 0.02 + 9, z * 0.02);
+      gheath[j * GN + i] = fbm(x * 0.09 - 4, z * 0.09 + 7);
+      gbrack[j * GN + i] = fbm(x * 0.035 - 11, z * 0.035 + 3);
+    }
   }
-  geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
-  // Vertex-colour-only terrain (Pass 3 QA fix): the old chain
-  // map × tint × vertex multiplied three dark factors — shaded
-  // slopes fell to charcoal and the warm grass albedo blew sunlit
-  // slopes out to beige sand (plus rough-map specular sparkle).
-  // Baked zone colours + matte roughness 0.96 + low env now read
-  // as lush mossy emerald/olive in sun and readable heather/
-  // slate-green in shade, at every distance.
-  const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    roughness: 0.96,
-    metalness: 0,
-    vertexColors: true,
-    envMapIntensity: 0.07,
-  }));
-  mesh.castShadow = false;
-  mesh.receiveShadow = false;
-  mesh.frustumCulled = false;
-  scene.add(mesh);
-
-  // Loch water: reflective disc seated in the sunken basin, catching
-  // the golden sky (strong env reflection, low roughness).
-  const water = new THREE.Mesh(
-    new THREE.CircleGeometry(72, 40),
-    new THREE.MeshStandardMaterial({
-      color: 0x2e4448, roughness: 0.14, metalness: 0.05,
-      envMapIntensity: 1.15, transparent: true, opacity: 0.96,
-    }),
+  const at = (f: Float32Array, i: number, j: number) =>
+    f[Math.max(0, Math.min(GN - 1, j)) * GN + Math.max(0, Math.min(GN - 1, i))];
+  for (let j = 0; j < GN; j++) {
+    for (let i = 0; i < GN; i++) {
+      const x = cellAt(i);
+      const z = cellAt(j);
+      const dhdx = (at(gh, i + 1, j) - at(gh, i - 1, j)) / (2 * cell);
+      const dhdz = (at(gh, i, j + 1) - at(gh, i, j - 1)) / (2 * cell);
+      const grad = Math.hypot(dhdx, dhdz);
+      const idx = j * GN + i;
+      ggrad[idx] = grad;
+      const inv = 1 / Math.hypot(dhdx, 1, dhdz);
+      gndl[idx] = Math.max(0, (-dhdx * sunDir.x + sunDir.y - dhdz * sunDir.z) * inv);
+      // Contact AO: stadium wall ring, castle crag, viaduct piers,
+      // canopy mounds, steep-face crevices.
+      const r = Math.hypot(x, z);
+      let ao = 1;
+      ao *= 1 - 0.42 * Math.exp(-((r - 87) * (r - 87)) / 128);
+      const dc = Math.hypot(x - CASTLE_ANCHOR.x, z - CASTLE_ANCHOR.z);
+      ao *= 1 - 0.36 * (1 - smoothstep(34, 80, dc));
+      for (const p of viaductPiers()) {
+        const d = Math.hypot(x - p.x, z - p.z);
+        if (d < 11) ao *= 1 - 0.42 * (1 - smoothstep(2.5, 11, d));
+      }
+      for (const mnd of FOREST_MOUNDS) {
+        const d = Math.hypot(x - mnd.x, z - mnd.z);
+        if (d < mnd.r) ao *= 1 - 0.34 * (1 - smoothstep(mnd.r * 0.35, mnd.r * 0.95, d));
+      }
+      ao *= 1 - 0.22 * smoothstep(0.45, 0.9, grad);
+      gao[idx] = ao;
+    }
+  }
+  const sample = (f: Float32Array, x: number, z: number): number => {
+    const gx = Math.max(0, Math.min(GN - 1.001, (x + WORLD_SPAN / 2) / cell - 0.5));
+    const gz = Math.max(0, Math.min(GN - 1.001, (z + WORLD_SPAN / 2) / cell - 0.5));
+    const i0 = Math.floor(gx);
+    const j0 = Math.floor(gz);
+    const fx = gx - i0;
+    const fz = gz - j0;
+    const a = f[j0 * GN + i0]!;
+    const b = f[j0 * GN + i0 + 1]!;
+    const c = f[(j0 + 1) * GN + i0]!;
+    const d = f[(j0 + 1) * GN + i0 + 1]!;
+    return (a * (1 - fx) + b * fx) * (1 - fz) + (c * (1 - fx) + d * fx) * fz;
+  };
+  // Road centreline samples with horizontal perpendiculars.
+  const roadCurve = new THREE.CatmullRomCurve3(
+    ROAD_CTRL.map(([x, z]) => new THREE.Vector3(x, 0, z)),
   );
-  water.rotation.x = -Math.PI / 2;
-  water.position.set(LOCH_CENTER.x, LOCH_WATER_Y, LOCH_CENTER.y);
-  water.scale.set(1.25, 1, 1);
-  water.castShadow = false;
-  scene.add(water);
+  const roadPts: { x: number; z: number; px: number; pz: number }[] = [];
+  for (let i = 0; i <= 48; i++) {
+    const pt = roadCurve.getPoint(i / 48);
+    const tan = roadCurve.getTangent(i / 48);
+    const tl = Math.hypot(tan.x, tan.z) || 1;
+    roadPts.push({ x: pt.x, z: pt.z, px: -tan.z / tl, pz: tan.x / tl });
+  }
+  const cv = document.createElement('canvas');
+  cv.width = RES;
+  cv.height = RES;
+  const ctx = cv.getContext('2d')!;
+  const img = ctx.createImageData(RES, RES);
+  const data = img.data;
+  const rgb: [number, number, number] = [0, 0, 0];
+  const mix3 = (src: readonly [number, number, number], k: number) => {
+    rgb[0] += (src[0] - rgb[0]) * k;
+    rgb[1] += (src[1] - rgb[1]) * k;
+    rgb[2] += (src[2] - rgb[2]) * k;
+  };
+  // Rich multi-biome sRGB palette (carried over from the Pass 3
+  // vertex zones, now painted at macro resolution).
+  const PAL = {
+    grass: [77, 122, 60], meadow: [104, 154, 79], valley: [55, 82, 58],
+    heather: [118, 71, 107], heatherBrown: [107, 82, 57], bracken: [170, 134, 73],
+    moss: [69, 103, 59], rock: [90, 98, 108], rockLight: [124, 134, 144],
+    warm: [178, 140, 83], pebble: [130, 120, 104], wet: [76, 74, 61],
+    road: [170, 156, 128], track: [118, 104, 84], apron: [88, 82, 64],
+  } as const;
+  for (let py = 0; py < RES; py++) {
+    const v = 1 - (py + 0.5) / RES;
+    const z = v * WORLD_SPAN - WORLD_SPAN / 2;
+    for (let px = 0; px < RES; px++) {
+      const x = ((px + 0.5) / RES) * WORLD_SPAN - WORLD_SPAN / 2;
+      const h = sample(gh, x, z);
+      const grad = sample(ggrad, x, z);
+      const ndl = sample(gndl, x, z);
+      const nM = sample(gmoss, x, z);
+      const nH = sample(gheath, x, z);
+      const nB = sample(gbrack, x, z);
+      const ao = sample(gao, x, z);
+      const r = Math.hypot(x, z);
+      rgb[0] = PAL.grass[0];
+      rgb[1] = PAL.grass[1];
+      rgb[2] = PAL.grass[2];
+      mix3(PAL.moss, nM);
+      // Vibrant mossy emerald meadow hugging the stadium apron.
+      mix3(PAL.meadow, (1 - smoothstep(95, 175, r)) * smoothstep(84, 100, r) * 0.55);
+      // Dark earth under the bowl (mostly occluded by the stands).
+      mix3(PAL.apron, (1 - smoothstep(58, 86, r)) * 0.85);
+      // Dark emerald valley floors between the hills.
+      const valleyK = (1 - smoothstep(0, 11, h)) * smoothstep(95, 170, r);
+      if (valleyK > 0) mix3(PAL.valley, valleyK * 0.6);
+      // Heather moor + golden bracken patches on the mid-slopes.
+      const moor = smoothstep(95, 165, r) * smoothstep(-2, 6, h) * (1 - smoothstep(26, 42, h));
+      if (moor > 0) {
+        if (nH > 0.52) mix3(PAL.heather, Math.min(0.88, (nH - 0.52) * 2.8) * moor);
+        if (nB > 0.6) mix3(PAL.bracken, Math.min(0.58, (nB - 0.6) * 3.0) * moor * (1 - Math.min(1, grad * 1.4)));
+        if (nB > 0.72) mix3(PAL.heatherBrown, Math.min(0.3, (nB - 0.72) * 2.4) * moor);
+      }
+      // Exposed grey rocky scree on steep slopes (gradient > ~0.35)
+      // and high ridge ground; paler scree on the steepest faces.
+      const rockK = Math.max(smoothstep(0.38, 0.9, grad) * 0.92, smoothstep(24, 44, h) * 0.75);
+      if (rockK > 0) mix3(PAL.rock, rockK);
+      const screeK = smoothstep(0.75, 1.15, grad) * 0.45;
+      if (screeK > 0) mix3(PAL.rockLight, screeK);
+      // Loch shoreline: mossy pebble band + dark wet margin.
+      const ld = Math.hypot((x - LOCH_CENTER.x) / 1.25, z - LOCH_CENTER.y);
+      if (ld < 110) {
+        const pebK = (1 - smoothstep(62, 88, ld)) * (1 - smoothstep(1.6, 4.6, h)) * 0.85;
+        if (pebK > 0) mix3(PAL.pebble, pebK);
+        const wetK = (1 - smoothstep(44, 66, ld)) * (1 - smoothstep(0.1, 1.5, h)) * 0.55;
+        if (wetK > 0) mix3(PAL.wet, wetK);
+      }
+      // Winding gravel approach road, baked in (wheel tracks darker).
+      if (x > 4 && x < 62 && z < -24 && z > -142) {
+        let best = 1e9;
+        let bPerp = 0;
+        for (const s of roadPts) {
+          const dx = x - s.x;
+          const dz = z - s.z;
+          const d2 = dx * dx + dz * dz;
+          if (d2 < best) {
+            best = d2;
+            bPerp = dx * s.px + dz * s.pz;
+          }
+        }
+        const d = Math.sqrt(best);
+        const roadK = 1 - smoothstep(2.1, 3.3, d);
+        if (roadK > 0) {
+          mix3(PAL.road, roadK * 0.92);
+          const trackBand = 1 - smoothstep(0.45, 1.15, Math.abs(Math.abs(bPerp) - 1.15));
+          mix3(PAL.track, roadK * trackBand * 0.5);
+        }
+      }
+      // Golden-hour rim on high sun-facing slopes.
+      const rimK = ndl * Math.min(1, grad * 1.6) * smoothstep(22, 40, h) * 0.1;
+      if (rimK > 0) mix3(PAL.warm, rimK);
+      // Analytical hillshade x baked contact AO.
+      const shade = (0.8 + 0.34 * ndl) * ao;
+      const o = (py * RES + px) * 4;
+      data[o] = Math.min(255, rgb[0] * shade);
+      data[o + 1] = Math.min(255, rgb[1] * shade);
+      data[o + 2] = Math.min(255, rgb[2] * shade);
+      data[o + 3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  const t = new THREE.CanvasTexture(cv);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = 4;
+  t.generateMipmaps = true;
+  t.minFilter = THREE.LinearMipmapLinearFilter;
+  t.magFilter = THREE.LinearFilter;
+  return t;
+}
 
-  // Scattered rock outcrops seated on the terrain (1 instanced draw):
-  // grey-slate boulders and knoll crags, denser on the new close-in
-  // embankments so the near ground gains rocky texture, not just grass.
-  const rockGeo = new THREE.DodecahedronGeometry(1, 0);
-  const rockMesh = new THREE.InstancedMesh(
-    rockGeo,
-    new THREE.MeshStandardMaterial({ color: 0x5d666f, roughness: 0.96, metalness: 0, envMapIntensity: 0.18 }),
-    72,
-  );
+// Scattered rock outcrops merged INTO the terrain draw (Pass 4
+// draw reclaim: the old InstancedMesh cost a full stereo draw).
+// Same hash placement as Pass 3; every rock keeps its seated
+// transform, gets world-space macro UVs (so it samples the local
+// ground biome) and a cool grey vertex tint over the terrain verts.
+function mergeRocksIntoTerrain(geo: THREE.BufferGeometry): THREE.BufferGeometry {
+  const base = geo.index ? geo.toNonIndexed() : geo;
+  const bPos = base.attributes.position as THREE.BufferAttribute;
+  const bNor = base.attributes.normal as THREE.BufferAttribute;
+  const bUv = base.attributes.uv as THREE.BufferAttribute;
+
+  const rockSrc = new THREE.DodecahedronGeometry(1, 0);
+  type Part = { pos: Float32Array; nor: Float32Array; shade: number };
+  const parts: Part[] = [];
   const m = new THREE.Matrix4();
   const q = new THREE.Quaternion();
   const e = new THREE.Euler();
   const s = new THREE.Vector3();
   const p = new THREE.Vector3();
-  let placed = 0;
   for (let i = 0; i < 72; i++) {
     const az = hash01(i * 3.7 + 1) * Math.PI * 2;
     // First half hug the near embankments (r 100–190), rest scatter mid-range.
@@ -318,83 +484,171 @@ export function buildTerrain(scene: Scene, sunDir: THREE.Vector3): TerrainVisual
     p.set(x, terrainHeight(x, z) + sc * 0.18, z);
     s.set(sc, sc * (0.55 + hash01(i * 7) * 0.5), sc);
     m.compose(p, q, s);
-    rockMesh.setMatrixAt(placed++, m);
+    const g = rockSrc.clone();
+    g.applyMatrix4(m);
+    parts.push({
+      pos: (g.attributes.position as THREE.BufferAttribute).array as Float32Array,
+      nor: (g.attributes.normal as THREE.BufferAttribute).array as Float32Array,
+      shade: 0.52 + hash01(i * 6.7) * 0.24,
+    });
   }
-  rockMesh.count = placed;
-  rockMesh.instanceMatrix.needsUpdate = true;
-  rockMesh.castShadow = false;
-  scene.add(rockMesh);
 
-  const road = buildApproachRoad(scene);
-  return { mesh, water, rocks: rockMesh, road };
+  let rockVerts = 0;
+  for (const part of parts) rockVerts += part.pos.length / 3;
+  const total = bPos.count + rockVerts;
+  const pos = new Float32Array(total * 3);
+  const nor = new Float32Array(total * 3);
+  const uv = new Float32Array(total * 2);
+  const col = new Float32Array(total * 3);
+  pos.set(bPos.array as Float32Array, 0);
+  nor.set(bNor.array as Float32Array, 0);
+  uv.set(bUv.array as Float32Array, 0);
+  // Terrain vertices: white tint (macro map carries all colour/AO).
+  for (let i = 0; i < bPos.count; i++) {
+    col[i * 3] = 1;
+    col[i * 3 + 1] = 1;
+    col[i * 3 + 2] = 1;
+  }
+  let off = bPos.count;
+  for (const part of parts) {
+    const n = part.pos.length / 3;
+    pos.set(part.pos, off * 3);
+    nor.set(part.nor, off * 3);
+    for (let i = 0; i < n; i++) {
+      const vi = off + i;
+      const wx = part.pos[i * 3]!;
+      const wz = part.pos[i * 3 + 2]!;
+      uv[vi * 2] = (wx + 780) / WORLD_SPAN;
+      uv[vi * 2 + 1] = (wz + 780) / WORLD_SPAN;
+      col[vi * 3] = part.shade * 0.92;
+      col[vi * 3 + 1] = part.shade * 0.97;
+      col[vi * 3 + 2] = part.shade * 1.06;
+    }
+    off += n;
+  }
+  const out = new THREE.BufferGeometry();
+  out.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  out.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+  out.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  out.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  return out;
 }
 
-// Winding stone/gravel approach road from the stadium's north apron
-// up the castle valley to the crag foot. Every vertex is draped on
-// terrainHeight(x,z) (+0.28 m lift, edges sampled individually so the
-// ribbon hugs cross-slopes without floating or clipping). Gravel
-// tint + darker wheel tracks are baked into vertex colours; the
-// shared repeat-3 stone PBR (already uploaded) does the rest.
-function buildApproachRoad(scene: Scene): Mesh {
-  const ctrl: [number, number][] = [
-    [18, -38], [27, -62], [24, -88], [34, -108], [44, -122],
+// Soft alpha-blended valley mist (Pass 4 Layer 2): two draped ribbon
+// strips (loch basin + castle approach valley) in ONE draw. Per-
+// vertex RGBA alpha (feathered radial falloff x slow streaks),
+// transparent + depthWrite false, ZERO alphaTest. Hovers ~2.6 m
+// above the local ground, never below the loch waterline.
+function buildMist(scene: Scene): Mesh {
+  const strips = [
+    { cx: LOCH_CENTER.x, cz: LOCH_CENTER.y, w: 215, d: 125, peak: 0.34, minY: 3.2 },
+    { cx: 26, cz: -118, w: 98, d: 145, peak: 0.25, minY: 2.4 },
   ];
-  const curve = new THREE.CatmullRomCurve3(
-    ctrl.map(([x, z]) => new THREE.Vector3(x, 0, z)),
-  );
-  const samples = 44;
-  const halfW = 2.3;
   const positions: number[] = [];
-  const uvs: number[] = [];
-  const cols: number[] = [];
+  const colors: number[] = [];
   const indices: number[] = [];
-  const pt = new THREE.Vector3();
-  const tan = new THREE.Vector3();
-  let dist = 0;
-  let prevX = ctrl[0]![0];
-  let prevZ = ctrl[0]![1];
-  for (let i = 0; i <= samples; i++) {
-    const t = i / samples;
-    curve.getPoint(t, pt);
-    curve.getTangent(t, tan);
-    dist += Math.hypot(pt.x - prevX, pt.z - prevZ);
-    prevX = pt.x;
-    prevZ = pt.z;
-    // Horizontal perpendicular (road runs roughly north, −Z).
-    const tl = Math.hypot(tan.x, tan.z) || 1;
-    const px = -tan.z / tl;
-    const pz = tan.x / tl;
-    for (const side of [-1, 0, 1] as const) {
-      const ex = pt.x + px * halfW * side;
-      const ez = pt.z + pz * halfW * side;
-      positions.push(ex, terrainHeight(ex, ez) + 0.28, ez);
-      uvs.push(side * 0.22 + 0.22, dist / 10.2);
-      // Gravel variation + darker wheel tracks at ±0.55 of half-width.
-      const grain = 0.86 + 0.24 * hash01(i * 3.3 + side * 7.1);
-      const track = side === 0 ? 1.0 : 0.78;
-      const s = grain * track;
-      cols.push(s * 0.98, s * 0.94, s * 0.88);
+  let vOff = 0;
+  for (const st of strips) {
+    const plane = new THREE.PlaneGeometry(st.w, st.d, 20, 11);
+    plane.rotateX(-Math.PI / 2);
+    const pa = plane.attributes.position as THREE.BufferAttribute;
+    for (let i = 0; i < pa.count; i++) {
+      const wx = st.cx + pa.getX(i);
+      const wz = st.cz + pa.getZ(i);
+      const y = Math.max(terrainHeight(wx, wz) + 2.6, st.minY);
+      positions.push(wx, y, wz);
+      const du = pa.getX(i) / (st.w / 2);
+      const dv = pa.getZ(i) / (st.d / 2);
+      const fall = 1 - smoothstep(0.5, 1.0, Math.hypot(du, dv));
+      const streak = 0.72 + 0.28 * Math.sin(wx * 0.09 + wz * 0.045);
+      colors.push(1, 1, 1, st.peak * fall * streak);
     }
-    if (i > 0) {
-      const a = (i - 1) * 3;
-      const b = a + 3;
-      indices.push(a, a + 1, b, b, a + 1, b + 1);
-      indices.push(a + 1, a + 2, b + 1, b + 1, a + 2, b + 2);
-    }
+    const ia = plane.index!;
+    for (let i = 0; i < ia.count; i++) indices.push(ia.getX(i) + vOff);
+    vOff += pa.count;
   }
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(positions), 3));
-  geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(uvs), 2));
-  geo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(cols), 3));
+  geo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(colors), 4));
   geo.setIndex(indices);
-  geo.computeVertexNormals();
-  const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({
-    ...pbrMaps('stone', 3), color: 0x9a8d78, roughness: 1,
-    vertexColors: true, envMapIntensity: 0.15,
+  const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({
+    color: 0xe9e0d0,
+    vertexColors: true,
+    transparent: true,
+    opacity: 0.9,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    fog: true,
   }));
   mesh.castShadow = false;
   mesh.receiveShadow = false;
   mesh.frustumCulled = false;
+  mesh.renderOrder = 4;
+  mesh.name = 'ValleyMist';
   scene.add(mesh);
   return mesh;
+}
+
+export function buildTerrain(scene: Scene, sunDir: THREE.Vector3): TerrainVisual {
+  const geo = buildTerrainGeometry();
+  const macroTex = buildTerrainMacroTexture(sunDir);
+  const merged = mergeRocksIntoTerrain(geo);
+  // Tiled grass detail normal so close-up ground has real texture
+  // under the macro map (matte, low env: no shiny beige blowout).
+  const detailNormal = pbrMaps('grass', 110, false, { albedo: false, roughness: false }).normalMap;
+  const mesh = new THREE.Mesh(merged, new THREE.MeshStandardMaterial({
+    map: macroTex,
+    normalMap: detailNormal,
+    normalScale: new THREE.Vector2(0.55, 0.55),
+    color: 0xffffff,
+    roughness: 0.94,
+    metalness: 0,
+    vertexColors: true,
+    envMapIntensity: 0.12,
+  }));
+  mesh.castShadow = false;
+  mesh.receiveShadow = false;
+  mesh.frustumCulled = false;
+  mesh.name = 'HighlandsTerrain';
+  scene.add(mesh);
+
+  // Loch water: sky-reflection sheen (envMapIntensity 0.9) over a
+  // slowly drifting ripple normal, framed by the baked shoreline.
+  const waterNormal = pbrMaps('grass', 7, false, { albedo: false, roughness: false }).normalMap;
+  const water = new THREE.Mesh(
+    new THREE.CircleGeometry(72, 40),
+    new THREE.MeshStandardMaterial({
+      color: 0x2e4448,
+      roughness: 0.13,
+      metalness: 0.05,
+      normalMap: waterNormal,
+      normalScale: new THREE.Vector2(0.3, 0.3),
+      envMapIntensity: 0.9,
+      transparent: true,
+      opacity: 0.96,
+    }),
+  );
+  water.rotation.x = -Math.PI / 2;
+  water.position.set(LOCH_CENTER.x, LOCH_WATER_Y, LOCH_CENTER.y);
+  water.scale.set(1.25, 1, 1);
+  water.castShadow = false;
+  scene.add(water);
+
+  const mist = buildMist(scene);
+  return {
+    mesh,
+    water,
+    mist,
+    update(time: number) {
+      // Slow ripple drift on the loch + gentle mist breathing.
+      if (waterNormal) {
+        waterNormal.offset.set((time * 0.008) % 1, (time * 0.005) % 1);
+      }
+      mist.position.set(
+        Math.sin(time * 0.021) * 4,
+        Math.sin(time * 0.037) * 0.35,
+        Math.cos(time * 0.017) * 3,
+      );
+    },
+  };
 }

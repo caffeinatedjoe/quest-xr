@@ -38,10 +38,11 @@ export const STAND_TIERS = 4;
 // decides towers, drapes, banners, trim, crowd robes and flags alike.
 export const HOUSE_PAIRS: [number, number][] = HOUSES.map((h) => [h.primary, h.secondary]);
 
-// Golden-hour sun: ~16° elevation, front-right of the default -Z view
-// so the disc and Mie glow are visible on spawn. Shared with the
-// DirectionalLight and (later) the baked PMREM hotspot.
-export const SUN_DIR = new THREE.Vector3(0.62, 0.28, -0.73).normalize();
+// Golden-hour sun: ~13° elevation (Pass 4: lowered from 16° to
+// meet the qwantani_sunset photo glow at ~7-10°), front-right of
+// the default -Z view so the disc and Mie glow are visible on
+// spawn. Shared with the DirectionalLight and the baked PMREM.
+export const SUN_DIR = new THREE.Vector3(0.63, 0.225, -0.742).normalize();
 
 // Shader time uniforms (sky + GPU cloth). One write per frame, no CPU cloth.
 const timeUniforms: { value: number }[] = [];
@@ -110,16 +111,17 @@ function makeEnvEquirectCanvas(): HTMLCanvasElement {
   return cv;
 }
 
-// Real CC0 HDRI (Poly Haven kloppenheim_06): background + PMREM env.
-// Rotated so the photo's sun sits toward SUN_DIR. Falls back silently
-// to the canvas bake above if the file cannot load.
+// Real CC0 HDRI (Poly Haven qwantani_sunset): background + PMREM env.
+// Rotated so the photo's sun glow (image az ~+40.7deg) sits toward
+// SUN_DIR (az ~-49.6deg): yaw = sunAz - imgAz = -1.578 rad. Falls
+// back silently to the canvas bake above if the file cannot load.
 async function applyHdriSky(scene: Scene, renderer: THREE.WebGLRenderer): Promise<void> {
   try {
     const tex = await new THREE.TextureLoader().loadAsync(assetUrl('assets/sky-golden-hour_2048x1024.webp'));
     tex.mapping = THREE.EquirectangularReflectionMapping;
     tex.colorSpace = THREE.SRGBColorSpace;
     tex.anisotropy = 4;
-    const rot = new THREE.Euler(0, -1.69, 0);
+    const rot = new THREE.Euler(0, -1.578, 0);
     scene.background = tex;
     scene.backgroundRotation = rot;
     const pmrem = new THREE.PMREMGenerator(renderer);
@@ -1527,6 +1529,7 @@ export function buildPitch(scene: Scene, renderer: THREE.WebGLRenderer): PitchVi
       for (let i = 0; i < timeUniforms.length; i++) timeUniforms[i]!.value = time;
       crowd.update(time);
       dragon.update(time);
+      vista.update(time);
     },
   };
 }

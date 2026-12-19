@@ -1,7 +1,9 @@
 // textures.ts — CC0 PBR image textures (Poly Haven, downscaled to 512px
-// WebP) + golden-hour HDRI (kloppenheim_06, 2048x1024 WebP). Every URL
-// resolves through BASE_URL so the build works locally and under the
-// GitHub Pages subpath (/quest-xr/next/) with no 404s.
+// WebP) + golden-hour HDRI (qwantani_sunset, 2048x1024 WebP) +
+// procedural Pass 4 canvas atlases (cyclorama panorama, conifer
+// canopy). Every URL resolves through BASE_URL so the build works
+// locally and under the GitHub Pages subpath (/quest-xr/next/) with
+// no 404s.
 
 import * as THREE from '@iwsdk/core';
 import type { Texture } from '@iwsdk/core';
@@ -186,6 +188,262 @@ export function houseAtlasTexture(): Texture {
   t.minFilter = THREE.LinearMipmapLinearFilter;
   t.magFilter = THREE.LinearFilter;
   atlasCache = t;
+  return t;
+}
+
+// Pass 4 Layer 1: seamless 2048x512 panoramic atlas shared by BOTH
+// merged cyclorama rings (one mono draw). Top half (canvas y 0-255,
+// v 0.5-1) = far craggy Highlands peaks in atmospheric blue-gold
+// haze; bottom half (canvas y 256-511, v 0-0.5) = jagged mid-distance
+// pine-treeline ridge. Bottom edges feather to transparent (mist
+// fade; the material uses transparent + depthWrite false, ZERO
+// alphaTest). Every ridge function uses integer cycle counts over
+// the width, so the panorama wraps seamlessly at the UV seam.
+let cycloCache: Texture | null = null;
+
+export function cycloramaTexture(): Texture {
+  if (cycloCache) return cycloCache;
+  const W = 2048;
+  const H = 512;
+  const cv = document.createElement('canvas');
+  cv.width = W;
+  cv.height = H;
+  const ctx = cv.getContext('2d')!;
+  const TAU = Math.PI * 2;
+  const hash = (i: number): number => {
+    const x = Math.sin(i * 127.1 + 311.7) * 43758.5453;
+    return x - Math.floor(x);
+  };
+  // Periodic ridge line: integer cycles only -> seamless wrap.
+  const ridgeFn = (base: number, a: [number, number, number, number], ph: number) =>
+    (x: number): number => base
+      - a[0] * Math.pow(0.5 + 0.5 * Math.sin(TAU * 3 * x / W + ph), 1.35)
+      - a[1] * Math.pow(0.5 + 0.5 * Math.sin(TAU * 7 * x / W + ph * 2.7), 2.0)
+      - a[2] * Math.sin(TAU * 13 * x / W + ph * 1.3)
+      - a[3] * Math.sin(TAU * 29 * x / W + ph * 0.6);
+  const ridgePath = (fn: (x: number) => number, bottom: number) => {
+    ctx.beginPath();
+    ctx.moveTo(0, fn(0));
+    for (let x = 8; x <= W; x += 8) ctx.lineTo(x, fn(x));
+    ctx.lineTo(W, bottom);
+    ctx.lineTo(0, bottom);
+    ctx.closePath();
+  };
+  const vGrad = (y0: number, y1: number, stops: [number, string][]) => {
+    const g = ctx.createLinearGradient(0, y0, 0, y1);
+    for (const [t, c] of stops) g.addColorStop(t, c);
+    return g;
+  };
+
+  // ---- Far peaks, back ridge (paler, more haze) ----
+  const farBack = ridgeFn(252, [86, 54, 20, 8], 1.2);
+  ridgePath(farBack, 256);
+  ctx.fillStyle = vGrad(80, 256, [[0, '#b3a28f'], [0.45, '#96909e'], [0.8, '#b8ab9c'], [1, '#c2b4a2']]);
+  ctx.fill();
+  // ---- Far peaks, front ridge (darker, crisper) ----
+  const farFront = ridgeFn(256, [64, 40, 16, 7], 4.1);
+  ridgePath(farFront, 256);
+  ctx.fillStyle = vGrad(120, 256, [[0, '#8d8178'], [0.4, '#74778a'], [0.75, '#9d9488'], [1, '#b3a693']]);
+  ctx.fill();
+  // Softened silhouette: blurred stroke along the front ridge.
+  ctx.beginPath();
+  ctx.moveTo(0, farFront(0));
+  for (let x = 8; x <= W; x += 8) ctx.lineTo(x, farFront(x));
+  ctx.strokeStyle = 'rgba(141,129,120,0.55)';
+  ctx.lineWidth = 4;
+  ctx.shadowColor = 'rgba(141,129,120,0.8)';
+  ctx.shadowBlur = 6;
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+  // Lit caps on local maxima + warm sun-kissed patches.
+  for (let x = 0; x < W; x += 6) {
+    const y = farFront(x);
+    if (y > 175) continue;
+    let isMax = true;
+    for (let dx = -24; dx <= 24; dx += 8) {
+      if (farFront((x + dx + W) % W) < y - 1) { isMax = false; break; }
+    }
+    if (!isMax) continue;
+    const g = ctx.createRadialGradient(x, y + 5, 0, x, y + 5, 26);
+    g.addColorStop(0, 'rgba(238,228,204,0.7)');
+    g.addColorStop(1, 'rgba(238,228,204,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.ellipse(x, y + 5, 26, 10, 0, 0, TAU);
+    ctx.fill();
+  }
+  // Strata shading clipped inside the front silhouette.
+  ctx.save();
+  ridgePath(farFront, 256);
+  ctx.clip();
+  for (let i = 0; i < 7; i++) {
+    const y = 150 + i * 16 + hash(i * 3.1) * 8;
+    ctx.fillStyle = `rgba(52,54,72,${0.05 + hash(i * 7.7) * 0.06})`;
+    ctx.fillRect(0, y, W, 5 + hash(i * 5.3) * 7);
+  }
+  for (let i = 0; i < 40; i++) {
+    const x = hash(i * 11.3) * W;
+    const y = farFront(x) + 6 + hash(i * 4.9) * 60;
+    ctx.fillStyle = `rgba(40,42,58,${0.05 + hash(i * 6.1) * 0.07})`;
+    ctx.fillRect(x, y, 3 + hash(i * 8.3) * 5, 18 + hash(i * 2.2) * 30);
+  }
+  // Haze pooling at the far base.
+  ctx.fillStyle = vGrad(196, 256, [[0, 'rgba(210,196,172,0)'], [1, 'rgba(210,196,172,0.4)']]);
+  ctx.fillRect(0, 196, W, 60);
+  ctx.restore();
+  // Feather the far band's bottom into mist (mid ring overlaps it).
+  ctx.globalCompositeOperation = 'destination-out';
+  ctx.fillStyle = vGrad(230, 256, [[0, 'rgba(0,0,0,0)'], [1, 'rgba(0,0,0,0.85)']]);
+  ctx.fillRect(0, 230, W, 26);
+  ctx.globalCompositeOperation = 'source-over';
+
+  // ---- Mist band behind the treeline ----
+  ctx.fillStyle = vGrad(262, 340, [[0, 'rgba(224,206,180,0)'], [0.5, 'rgba(224,206,180,0.20)'], [1, 'rgba(224,206,180,0)']]);
+  ctx.fillRect(0, 262, W, 78);
+
+  // ---- Mid treeline, hazy inner ridge ----
+  const midBack = ridgeFn(492, [30, 18, 10, 4], 0.7);
+  ridgePath(midBack, 511);
+  ctx.fillStyle = vGrad(420, 511, [[0, '#495f4f'], [1, '#374a3e']]);
+  ctx.fill();
+  // ---- Mid treeline, main ridge ----
+  const midMain = ridgeFn(498, [34, 20, 11, 5], 2.9);
+  ridgePath(midMain, 511);
+  ctx.fillStyle = vGrad(424, 511, [[0, '#334c3b'], [0.55, '#263d2f'], [1, '#1e3227']]);
+  ctx.fill();
+  // Conifer spikes along the ridge (drawn wrapped for the seam).
+  ctx.fillStyle = 'rgba(18,36,25,0.95)';
+  for (let x = 0; x < W; x += 6) {
+    const y = midMain(x);
+    const hgt = 10 + hash(x * 0.37) * 13;
+    const lean = (hash(x * 0.91) - 0.5) * 4;
+    for (const ox of [-W, 0, W]) {
+      ctx.beginPath();
+      ctx.moveTo(x + ox - 4.5, y + 3);
+      ctx.lineTo(x + ox + 4.5, y + 3);
+      ctx.lineTo(x + ox + lean, y - hgt);
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+  // Sunlit rim along the treeline crest.
+  ctx.beginPath();
+  ctx.moveTo(0, midMain(0));
+  for (let x = 8; x <= W; x += 8) ctx.lineTo(x, midMain(x));
+  ctx.strokeStyle = 'rgba(140,158,114,0.65)';
+  ctx.lineWidth = 2.5;
+  ctx.stroke();
+  // Front mist wisps drifting over the lower treeline.
+  for (let i = 0; i < 6; i++) {
+    const x = hash(i * 13.7 + 2) * W;
+    const y = 440 + hash(i * 7.9) * 46;
+    const g = ctx.createRadialGradient(x, y, 0, x, y, 150 + hash(i * 3.3) * 120);
+    g.addColorStop(0, 'rgba(232,218,196,0.16)');
+    g.addColorStop(1, 'rgba(232,218,196,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.ellipse(x, y, 150 + hash(i * 3.3) * 120, 26, 0, 0, TAU);
+    ctx.fill();
+  }
+  // Feather the bottom edge fully into mist (ZERO alphaTest).
+  ctx.globalCompositeOperation = 'destination-out';
+  ctx.fillStyle = vGrad(456, 511, [[0, 'rgba(0,0,0,0)'], [1, 'rgba(0,0,0,1)']]);
+  ctx.fillRect(0, 456, W, 55);
+  ctx.globalCompositeOperation = 'source-over';
+
+  const t = new THREE.CanvasTexture(cv);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = 4;
+  t.generateMipmaps = true;
+  t.minFilter = THREE.LinearMipmapLinearFilter;
+  t.magFilter = THREE.LinearFilter;
+  cycloCache = t;
+  return t;
+}
+
+// Pass 4 Layer 3: 512x512 procedural conifer-canopy albedo for the
+// merged Forbidden Forest canopy mounds. Deep shadowed spruce
+// masses, textured needle-bough clusters, sparse warm sunlit tips.
+// Drawn tileable (edge-wrapped strokes) so planar world UVs repeat
+// every ~26 m without a visible seam.
+let canopyCache: Texture | null = null;
+
+export function canopyTexture(): Texture {
+  if (canopyCache) return canopyCache;
+  const S = 512;
+  const cv = document.createElement('canvas');
+  cv.width = S;
+  cv.height = S;
+  const ctx = cv.getContext('2d')!;
+  const TAU = Math.PI * 2;
+  const hash = (i: number): number => {
+    const x = Math.sin(i * 127.1 + 311.7) * 43758.5453;
+    return x - Math.floor(x);
+  };
+  ctx.fillStyle = '#1f3226';
+  ctx.fillRect(0, 0, S, S);
+  const drawWrapped = (x: number, y: number, fn: (dx: number, dy: number) => void) => {
+    fn(0, 0);
+    if (x < 40) fn(S, 0);
+    if (x > S - 40) fn(-S, 0);
+    if (y < 40) fn(0, S);
+    if (y > S - 40) fn(0, -S);
+  };
+  // Bough masses: overlapping soft dark/light blotches (large radii
+  // so the canopy texture still reads at 200-300 m, not averaged flat).
+  const masses = ['#33543a', '#3f6240', '#2c4a34', '#3a5c3c', '#4a6e44'];
+  for (let i = 0; i < 110; i++) {
+    const x = hash(i * 3.7) * S;
+    const y = hash(i * 9.1 + 4) * S;
+    const r = 26 + hash(i * 5.3 + 8) * 64;
+    drawWrapped(x, y, (dx, dy) => {
+      const g = ctx.createRadialGradient(x + dx, y + dy, 0, x + dx, y + dy, r);
+      g.addColorStop(0, masses[i % masses.length]! + 'cc');
+      g.addColorStop(1, masses[i % masses.length]! + '00');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(x + dx, y + dy, r, 0, TAU);
+      ctx.fill();
+    });
+  }
+  // Needle clusters: short drooping strokes in layered spruce greens.
+  const needles = ['#4c7448', '#5d8449', '#44663f', '#6d8f4f', '#38543a'];
+  for (let i = 0; i < 2400; i++) {
+    const x = hash(i * 1.31) * S;
+    const y = hash(i * 2.17 + 6) * S;
+    const len = 5 + hash(i * 4.3 + 2) * 7;
+    const ang = Math.PI / 2 + (hash(i * 6.7) - 0.5) * 1.5; // droop downward
+    const sunlit = hash(i * 8.9 + 1) > 0.82;
+    ctx.strokeStyle = sunlit ? '#93a95c' : needles[i % needles.length]!;
+    ctx.lineWidth = 2.2;
+    drawWrapped(x, y, (dx, dy) => {
+      ctx.beginPath();
+      ctx.moveTo(x + dx, y + dy);
+      ctx.lineTo(x + dx + Math.cos(ang) * len, y + dy + Math.sin(ang) * len);
+      ctx.stroke();
+    });
+  }
+  // Deep shadow dapple under the boughs.
+  ctx.fillStyle = 'rgba(16,30,20,0.5)';
+  for (let i = 0; i < 420; i++) {
+    const x = hash(i * 5.9 + 3) * S;
+    const y = hash(i * 3.3 + 9) * S;
+    const r = 2 + hash(i * 7.1) * 6;
+    drawWrapped(x, y, (dx, dy) => {
+      ctx.beginPath();
+      ctx.arc(x + dx, y + dy, r, 0, TAU);
+      ctx.fill();
+    });
+  }
+  const t = new THREE.CanvasTexture(cv);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.wrapS = THREE.RepeatWrapping;
+  t.wrapT = THREE.RepeatWrapping;
+  t.anisotropy = 4;
+  t.generateMipmaps = true;
+  t.minFilter = THREE.LinearMipmapLinearFilter;
+  t.magFilter = THREE.LinearFilter;
+  canopyCache = t;
   return t;
 }
 
