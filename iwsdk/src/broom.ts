@@ -10,6 +10,7 @@
 
 import * as THREE from '@iwsdk/core';
 import type { Group } from '@iwsdk/core';
+import { pbrMaps } from './textures.js';
 
 export const BROOM_LENGTH = 1.5;
 // Local offsets along the stick: front tip, rear grip end.
@@ -150,7 +151,7 @@ function mergeParts(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
 
 function makeShaftGeo(): THREE.BufferGeometry {
   // radiusTop at +Y (becomes +Z rear after rotateX), radiusBottom at tip.
-  const geo = new THREE.CylinderGeometry(0.031, 0.0165, BROOM_LENGTH, 10, 20);
+  const geo = new THREE.CylinderGeometry(0.031, 0.0165, BROOM_LENGTH, 10, 3);
   const pos = geo.attributes.position as THREE.BufferAttribute;
   for (let i = 0; i < pos.count; i++) {
     const y = pos.getY(i);
@@ -198,7 +199,7 @@ export function buildBroom(): Group {
   // Stitched / ribbed leather wrap at the forward-hand zone, centred
   // on broom-control gripLocalZ (−0.20) so both hands land on leather.
   wood.push(colored(xform(
-    new THREE.CylinderGeometry(0.038, 0.040, 0.34, 10, 8),
+    new THREE.CylinderGeometry(0.038, 0.040, 0.34, 10, 2),
     0, 0, -0.20, Math.PI / 2, 0, 0, 1, 1, 1,
   ), LEATHER));
   for (let i = 0; i < 7; i++) {
@@ -279,18 +280,27 @@ export function buildBroom(): Group {
     ), BRASS));
   }
 
+  const woodPbr = pbrMaps('wood', 2);
   const woodMat = new THREE.MeshStandardMaterial({
     map: makeWoodTexture(),
+    // metalnessMap (green ~0.9) x metalness 0.03 is negligible on
+    // wood but makes this program identical to the gold/brass one.
+    metalnessMap: pbrMaps('metal', 1, true).metalnessMap,
+    // Leather ships no albedo file: base colour (canvas wood map +
+    // vertex colours) carries the tone; load only its normal map.
+    normalMap: pbrMaps('leather', 2, false, { albedo: false, roughness: false }).normalMap,
+    roughnessMap: woodPbr.roughnessMap,
     vertexColors: true,
-    roughness: 0.82,
-    metalness: 0.05,
-    envMapIntensity: 0.35,
+    roughness: 1,
+    metalness: 0.03,
+    envMapIntensity: 0.4,
   });
   const brassMat = new THREE.MeshStandardMaterial({
+    ...pbrMaps('metal', 1, true),
     color: 0xffffff,
     vertexColors: true,
     metalness: 1.0,
-    roughness: 0.22,
+    roughness: 0.38,
     envMapIntensity: 1.5,
   });
   group.add(new THREE.Mesh(mergeParts(wood), woodMat));

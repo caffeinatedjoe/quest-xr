@@ -5,25 +5,25 @@
 
 import * as THREE from '@iwsdk/core';
 import type { InstancedMesh } from '@iwsdk/core';
+import { HOUSES, houseIndexForPosition } from './houses.js';
 
 // Must match `buildStands` in pitch.ts (oval bowl, 4-tier benches).
+// House colours/quadrants come from houses.ts (single source of truth).
 const PITCH_LENGTH = 120;
 const PITCH_WIDTH = 45;
 const STAND_SEGMENTS = 44;
 const STAND_TIERS = 4;
-const HOUSE_PAIRS: [number, number][] = [
-  [0xa31621, 0xd9a514],
-  [0x1e6b3a, 0xc0c6cc],
-  [0x1f4e9e, 0xb08d57],
-  [0xe3b505, 0x222222],
-];
 
-export const SPECTATORS_PER_BENCH = 7;
+// Packed sold-out density (Pass 3): 10 shoulder-to-shoulder figures
+// per 7.7 m bench (was 7 sparse pins). Funded by the cheaper 9-tri
+// hooded-cone figure below — total crowd tris stay near Pass 2.
+export const SPECTATORS_PER_BENCH = 8;
 export const EXCITEMENT_DECAY_SEC = 3;
 
 export type CrowdVisual = {
   mesh: InstancedMesh;
   count: number;
+  excitementUniform: { value: number };
   setExcitement: (v: number) => void;
   update: (time: number) => void;
 };
@@ -73,24 +73,32 @@ function tintGeo(geo: THREE.BufferGeometry, shade: number): THREE.BufferGeometry
   return g;
 }
 
-// Sitting spectator: tapered robe box + octahedron head. 20 triangles.
-// Upper verts (y > 0.52) are the "arms/shoulders" the GPU bobs.
+// Seated hooded spectator (Pass 3): open 5-sided cone robe (5 tris —
+// the apex reads as the hood point) + small tetra head at the apex
+// front. 9 triangles total vs Pass 2's 16, funding the denser pack.
+// tintGeo shades hem→apex; the GPU shader bobs upper verts (hood).
 function spectatorGeometry(): THREE.BufferGeometry {
-  const robe = new THREE.BoxGeometry(0.34, 0.68, 0.22);
-  robe.translate(0, 0.34, 0);
-  const rp = robe.attributes.position as THREE.BufferAttribute;
-  for (let i = 0; i < rp.count; i++) {
-    if (rp.getY(i) > 0.48) {
-      rp.setX(i, rp.getX(i) * 0.78);
-      rp.setZ(i, rp.getZ(i) * 0.82);
-    }
+  // Pass 5: hand-built 4-sided apex fan (4 tris) replaces the
+  // 5-sided ConeGeometry (10 tris incl. 5 apex degenerates counted
+  // by renderer.info) — the 0.78 m hood reads identically at the
+  // 30-90 m crowd distance. ~40% fewer crowd triangles.
+  const fanPos: number[] = [0, 0.78, 0];
+  const fanIdx: number[] = [];
+  for (let k = 0; k < 4; k++) {
+    const a2 = (k / 4) * Math.PI * 2 + Math.PI / 4;
+    fanPos.push(Math.cos(a2) * 0.24, 0, Math.sin(a2) * 0.24);
   }
+  for (let k = 0; k < 4; k++) fanIdx.push(0, 1 + ((k + 1) % 4), 1 + k);
+  const robe = new THREE.BufferGeometry();
+  robe.setAttribute('position', new THREE.BufferAttribute(new Float32Array(fanPos), 3));
+  robe.setIndex(fanIdx);
   robe.computeVertexNormals();
-  const head = new THREE.OctahedronGeometry(0.105, 0);
-  head.translate(0, 0.78, 0.02);
+  const head = new THREE.TetrahedronGeometry(0.12);
+  head.rotateX(0.5);
+  head.translate(0, 0.72, 0.055);
   return mergeParts([
-    tintGeo(robe, 0.92),
-    tintGeo(head, 1.08),
+    tintGeo(robe, 0.95),
+    tintGeo(head, 1.18),
   ]);
 }
 
@@ -108,14 +116,11 @@ function lerpHex(a: number, b: number, t: number, out: THREE.Color): THREE.Color
 function makeCrowdMaterial(
   uTime: { value: number },
   uExcitement: { value: number },
-): THREE.MeshStandardMaterial {
-  const mat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    roughness: 0.88,
-    metalness: 0.06,
+): THREE.MeshLambertMaterial {
+  const mat = new THREE.MeshLambertMaterial({
     vertexColors: true,
-    envMapIntensity: 0.28,
   });
+  mat.color = new THREE.Color(1.1, 1.1, 1.1);
   mat.onBeforeCompile = (shader) => {
     shader.uniforms['uTime'] = uTime;
     shader.uniforms['uExcitement'] = uExcitement;
@@ -149,7 +154,7 @@ function makeCrowdMaterial(
         ].join('\n'),
       );
   };
-  mat.customProgramCacheKey = () => 'quest-crowd-v1';
+  mat.customProgramCacheKey = () => 'quest-crowd-v2';
   return mat;
 }
 
@@ -181,7 +186,10 @@ export function buildCrowd(): CrowdVisual {
     const yaw = Math.atan2(-(PITCH_WIDTH / 2) * ca, -(PITCH_LENGTH / 2) * sa);
     const tx = -sa;
     const tz = ca;
-    const pair = HOUSE_PAIRS[i % 4]!;
+    // Quadrant house of this segment's bench centre (Pass 3) — the
+    // whole segment's crowd wears one House, matching its banners,
+    // trim band and towers.
+    const pair = HOUSES[houseIndexForPosition(ca * (PITCH_LENGTH / 2), sa * (PITCH_WIDTH / 2))]!;
     for (let t = 0; t < STAND_TIERS; t++) {
       const f = 1.16 + t * 0.055;
       const cx = ca * (PITCH_LENGTH / 2) * f;
@@ -212,10 +220,13 @@ export function buildCrowd(): CrowdVisual {
         s.set(sc, sc, sc);
         m.compose(p, q, s);
         mesh.setMatrixAt(n, m);
-        const robeMix = 0.38 + hash01(k + 11) * 0.45;
+        // Strong quadrant colour (Pass 3): only a whisper of shade
+        // variation toward dark, so packed tiers read as solid House
+        // blocks; ~14% wear the secondary (scarf/robe accent).
+        const robeMix = 0.08 + hash01(k + 11) * 0.30;
         const accent = hash01(k + 23);
-        if (accent > 0.86) lerpHex(pair[1], dark, 0.22, col);
-        else lerpHex(pair[0], dark, robeMix, col);
+        if (accent > 0.86) lerpHex(pair.secondary, dark, 0.15, col);
+        else lerpHex(pair.primary, dark, robeMix, col);
         mesh.setColorAt(n, col);
         n++;
       }
@@ -229,6 +240,7 @@ export function buildCrowd(): CrowdVisual {
   return {
     mesh,
     count: n,
+    excitementUniform: uExcitement,
     setExcitement(v: number) {
       uExcitement.value = v < 0 ? 0 : v > 1 ? 1 : v;
     },

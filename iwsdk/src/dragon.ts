@@ -146,11 +146,13 @@ function batWing(side: 1 | -1): THREE.BufferGeometry {
 }
 
 function dragonGeometry(sunDir: THREE.Vector3): THREE.BufferGeometry {
-  const bronze = 0x3a2c22;
-  const obsidian = 0x1a1614;
-  const horn = 0x4a4036;
-  const membrane = 0x241c18;
-  const ridge = 0x2e241c;
+  const bronze = 0x6b4a2e;
+  const obsidian = 0x33261e;
+  const horn = 0x8a7458;
+  // Warm copper membrane (Pass 3): backlit sunset glow so the wings
+  // read as a dramatic creature, never a black cutout.
+  const membrane = 0x9c6736;
+  const ridge = 0x54402c;
   const parts: THREE.BufferGeometry[] = [];
   const lit = (g: THREE.BufferGeometry, hex: number, r = 0.3) => bake(g, hex, sunDir, r);
 
@@ -187,9 +189,10 @@ function dragonGeometry(sunDir: THREE.Vector3): THREE.BufferGeometry {
   for (let i = 0; i < 4; i++) {
     parts.push(lit(cone(0.14, 0.62, 5, 0, 0.95, 1.4 - i * 1.05, 0, 0, 0), ridge, 0.2));
   }
-  // Bat wings (real geometry, no cards).
-  parts.push(lit(batWing(1), membrane, 0.38));
-  parts.push(lit(batWing(-1), membrane, 0.38));
+  // Bat wings (real geometry, no cards) — strong warm rim so the
+  // membranes glow backlit against the sunset.
+  parts.push(lit(batWing(1), membrane, 0.72));
+  parts.push(lit(batWing(-1), membrane, 0.72));
   // Wing spars (leading-edge bones).
   parts.push(lit(cyl(0.08, 0.05, 10.2, 5, 5.4, 0.7, 0.2, 0, 0, Math.PI / 2), horn, 0.22));
   parts.push(lit(cyl(0.08, 0.05, 10.2, 5, -5.4, 0.7, 0.2, 0, 0, -Math.PI / 2), horn, 0.22));
@@ -199,14 +202,18 @@ function dragonGeometry(sunDir: THREE.Vector3): THREE.BufferGeometry {
   return geo;
 }
 
-function makeDragonMaterial(uTime: { value: number }): THREE.MeshStandardMaterial {
-  const mat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    roughness: 0.52,
-    metalness: 0.48,
+function makeDragonMaterial(uTime: { value: number }): THREE.MeshLambertMaterial {
+  const mat = new THREE.MeshLambertMaterial({
+    // Pass 3: less metal (was reading near-black), warmer env lift
+    // and a faint sunset emissive so the silhouette stays dramatic
+    // but never a pure black cutout against the sky.
+    // Pass 5: Lambert (was Standard); 1.15x + emissive keep the
+    // backlit silhouette readable at range.
     vertexColors: true,
-    envMapIntensity: 0.55,
+    emissive: 0x2e1a08,
+    emissiveIntensity: 0.5,
   });
+  mat.color = new THREE.Color(1.15, 1.15, 1.15);
   mat.onBeforeCompile = (shader) => {
     shader.uniforms['uTime'] = uTime;
     shader.vertexShader = shader.vertexShader
@@ -248,17 +255,19 @@ function makeDragonMaterial(uTime: { value: number }): THREE.MeshStandardMateria
 
 // Figure-8 (lemniscate) high above the castle cliffs / Highland peaks,
 // well outside the playable pitch (ellipse 60×22.5 m, height ≤26 m).
+// Pass 2: tighter orbit hugging the castle spires (bell-tower crown
+// ≈76 m) so the dragon reads dramatic from the stadium, not a speck.
 export function dragonOrbit(
   time: number,
   out: { x: number; y: number; z: number; hx: number; hy: number; hz: number; bank: number },
 ): typeof out {
   const w = 0.085;
   const t = time * w;
-  const cx = CASTLE_ANCHOR.x - 6;
-  const cy = 78;
-  const cz = CASTLE_ANCHOR.z - 22;
-  const ax = 82;
-  const az = 54;
+  const cx = CASTLE_ANCHOR.x - 10;
+  const cy = 76;
+  const cz = CASTLE_ANCHOR.z - 14;
+  const ax = 58;
+  const az = 40;
   const s = Math.sin(t);
   const c = Math.cos(t);
   out.x = cx + ax * s;
@@ -275,7 +284,38 @@ export function dragonOrbit(
   return out;
 }
 
-export function buildDragon(scene: Scene, sunDir: THREE.Vector3): DragonVisual {
+// Periodic flame puff: additive cone from the jaws, alpha fading
+// along its length in the fragment shader, envelope driven per-frame
+// in update() (one draw, no alphaTest, depthWrite off).
+function makeFlame(
+  flameMat: THREE.ShaderMaterial,
+  flamePuff: { value: number },
+): { mesh: THREE.InstancedMesh; puff: { value: number } } {
+  const geo = new THREE.ConeGeometry(1.05, 7, 10, 1, true);
+  geo.rotateX(Math.PI / 2); // tip forward (+Z local, the nose dir)
+  const n = (geo.attributes.position as THREE.BufferAttribute).count;
+  geo.setAttribute('aMode', new THREE.BufferAttribute(new Float32Array(n).fill(2), 1));
+  const colA = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) {
+    colA[i * 3] = 1.0;
+    colA[i * 3 + 1] = 0.60;
+    colA[i * 3 + 2] = 0.235;
+  }
+  geo.setAttribute('color', new THREE.BufferAttribute(colA, 3));
+  const mesh = new THREE.InstancedMesh(geo, flameMat, 1);
+  mesh.setMatrixAt(0, new THREE.Matrix4());
+  mesh.position.set(0, 0.62, 9.2);
+  mesh.renderOrder = 6;
+  mesh.frustumCulled = false;
+  mesh.visible = false;
+  return { mesh, puff: flamePuff };
+}
+export function buildDragon(
+  scene: Scene,
+  sunDir: THREE.Vector3,
+  flameMat: THREE.ShaderMaterial,
+  flamePuff: { value: number },
+): DragonVisual {
   const uTime = { value: 0 };
   const geo = dragonGeometry(sunDir);
   const mat = makeDragonMaterial(uTime);
@@ -286,6 +326,10 @@ export function buildDragon(scene: Scene, sunDir: THREE.Vector3): DragonVisual {
   const group = new THREE.Group();
   group.name = 'DragonOrbit';
   group.add(mesh);
+  const flame = makeFlame(flameMat, flamePuff);
+  group.add(flame.mesh);
+  // Pass 2: larger dragon (1.35×) on a tighter spire-hugging orbit.
+  group.scale.setScalar(1.35);
   scene.add(group);
 
   const pose = { x: 0, y: 0, z: 0, hx: 0, hy: 0, hz: -1, bank: 0 };
@@ -302,6 +346,19 @@ export function buildDragon(scene: Scene, sunDir: THREE.Vector3): DragonVisual {
     dummy.lookAt(look);
     group.quaternion.copy(dummy.quaternion);
     group.rotateZ(pose.bank);
+    // Flame puff envelope: 1.8 s blast every 11 s, fast rise, soft fall.
+    const ph = time % 11;
+    let env = 0;
+    if (ph < 1.8) {
+      env = Math.min(1, ph / 0.3) * Math.max(0, 1 - Math.max(0, ph - 0.35) / 1.45);
+    }
+    flame.puff.value = env;
+    flame.mesh.visible = env > 0.02;
+    if (flame.mesh.visible) {
+      // Radial width lives in the shared uPuff uniform (mode 2);
+      // mesh scale only stretches the cone length with the envelope.
+      flame.mesh.scale.set(1, 1, 0.4 + 0.75 * env);
+    }
   }
   update(0);
   return { group, mesh, update };

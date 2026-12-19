@@ -18,6 +18,8 @@ import {
   InputComponent,
   Mesh,
   MeshBasicMaterial,
+  InstancedMesh,
+  Euler,
   Object3D,
   PlaneGeometry,
   Quaternion,
@@ -32,11 +34,16 @@ import {
   ACESFilmicToneMapping,
   XROrigin,
   CanvasTexture,
+  BufferGeometry,
+  BufferAttribute,
   CircleGeometry,
   DoubleSide,
   SRGBColorSpace,
   LinearMipmapLinearFilter,
   LinearFilter,
+  DynamicDrawUsage,
+  Color,
+  ShaderMaterial,
 } from '@iwsdk/core';
 import {
   MAX_SPEED,
@@ -110,7 +117,7 @@ import {
   MODE_TELEGRAPH,
 } from './bludger-ai.js';
 import type { BludgerState } from './bludger-ai.js';
-import { buildBludger } from './bludger.js';
+import { buildBludgerPair } from './bludger.js';
 import { buildAiPlayers } from './ai-players.js';
 import { createAudio } from './audio.js';
 import { GameState } from './game-component.js';
@@ -154,20 +161,21 @@ export class QuidditchSystem extends createSystem({}) {
   private snitchVisual!: ReturnType<typeof buildSnitch>;
   private snitch!: SnitchState;
   private snitchRng: () => number = createRng(1337);
-  private startPanel!: Mesh;
   private caughtPanel!: ReturnType<typeof createCaughtPanel>;
-  private vignette!: Mesh;
-  private vignetteMat!: MeshBasicMaterial;
-  private arrow!: Mesh;
-  private blobShadow!: Mesh;
-  private blobMat!: MeshBasicMaterial;
+  private fxUniforms!: Record<string, { value: unknown }>;
+  private caughtAnchor = new Object3D();
+  private hudAnchor = new Object3D();
+  private caughtShown = false;
   private audio!: ReturnType<typeof createAudio>;
   private handMaterial!: ReturnType<typeof createHandMaterial>;
   private stateEntity: import('@iwsdk/core').Entity | null = null;
 
   // Bludgers + hit reaction (knockback, slowdown, yaw wobble).
   private bludgers: BludgerState[] = [];
-  private bludgerMeshes: Mesh[] = [];
+  private bludgerMesh: InstancedMesh | null = null;
+  private bludgerSpin = [0, 0];
+  private bludgerSpinZ = [0, 0];
+  private bludgerEuler = new Euler();
   private bludgerRng: () => number = createRng(4242);
   private knockVel = new Vector3();
   private slowTimer = 0;
@@ -188,8 +196,11 @@ export class QuidditchSystem extends createSystem({}) {
   // Hands: our translucent grip hands parented to IWSDK grip spaces;
   // tracked-hand visuals are IWSDK's, restyled translucent in place.
   private handFallbacks: ReturnType<typeof createFallbackHand>[] = [];
-  private gripHands: Group[] = [];
+  private gripFists: InstancedMesh | null = null;
+  private tmpInvMat = new Matrix4();
+  private fistMirrorMat = new Matrix4().makeScale(-1, 1, 1);
   private handStyled = [false, false];
+  private handVisualDelay = [0, 0];
   private handConnectedAt = [-1e9, -1e9];
   private handMeshLoaded = [false, false];
   private debouncers = [createGestureDebouncer(), createGestureDebouncer()];
@@ -263,6 +274,18 @@ export class QuidditchSystem extends createSystem({}) {
   private tmpQuat = new Quaternion();
   private tmpMat = new Matrix4();
   private tmpJointMat = new Matrix4();
+  // Hides IWSDK controller ray cylinders (ShaderMaterial + cylinder
+  // geometry under the rig; our own rig children never match both).
+  // Preallocated callback: zero per-frame allocation.
+  private hideRayCb = (o: Object3D): void => {
+    const m = o as Mesh;
+    if (m.isMesh && m.material && (m.material as { isShaderMaterial?: boolean }).isShaderMaterial && m.geometry?.type === 'CylinderGeometry') {
+      m.visible = false;
+      // Also hide the dedicated ray-space parent so IWSDK re-showing
+      // the mesh cannot draw (and compile) it for even one frame.
+      if (m.parent) m.parent.visible = false;
+    }
+  };
   private dummy = new Object3D();
   private broomDirV = new Vector3(0, 0, -1);
   private plainKnock: Vec3Like = { x: 0, y: 0, z: 0 };
@@ -289,12 +312,12 @@ export class QuidditchSystem extends createSystem({}) {
     this.rendererRef.outputColorSpace = SRGBColorSpace;
     this.rendererRef.shadowMap.enabled = false;
     // Quest 2 render tuning (must be set before a session starts):
-    // native framebuffer, foveation 0.68 (crisp center, GPU margin).
+    // native framebuffer, foveation 0.75 (crisp center, GPU margin).
     // World.create already enables 4x MSAA (`antialias: true`) and
     // `multiviewStereo: true`. No post-process, no shadow maps.
     try {
       this.rendererRef.xr.setFramebufferScaleFactor(1.0);
-      this.rendererRef.xr.setFoveation(0.68);
+      this.rendererRef.xr.setFoveation(0.75);
     } catch {
       /* emulator without XR framebuffer control */
     }
@@ -323,7 +346,6 @@ export class QuidditchSystem extends createSystem({}) {
     this.pitchVisual = buildPitch(this.sceneRef, this.rendererRef);
     this.atmosphere = buildAtmosphere(SUN_DIR);
     this.atmosphere.attach(this.cameraRef);
-    this.sceneRef.add(this.atmosphere.motes);
 
     // Broom + its HUD. Parent to the rig so a local hip placement
     // stays pinned under the player at any translation/yaw; a scene
@@ -331,9 +353,9 @@ export class QuidditchSystem extends createSystem({}) {
     this.broom = buildBroom();
     this.rig.add(this.broom);
     this.broomHud = createBroomHud();
-    this.broomHud.mesh.position.set(0, 0.19, -0.25);
-    this.broomHud.mesh.rotation.x = -0.6;
-    this.broom.add(this.broomHud.mesh);
+    this.hudAnchor.position.set(0, 0.19, -0.25);
+    this.hudAnchor.rotation.x = -0.6;
+    this.broom.add(this.hudAnchor);
 
     // Snitch.
     this.snitchVisual = buildSnitch();
@@ -352,64 +374,246 @@ export class QuidditchSystem extends createSystem({}) {
       createBludgerAI({ x: -22, y: 11, z: 9 }, 12, 0.3),
       createBludgerAI({ x: 24, y: 9, z: -10 }, 20, 2.1),
     ];
-    for (const b of this.bludgers) {
-      const mesh = buildBludger();
-      mesh.position.set(b.pos.x, b.pos.y, b.pos.z);
-      mesh.visible = !this.viewMode;
-      this.sceneRef.add(mesh);
-      this.bludgerMeshes.push(mesh);
+    this.bludgerMesh = buildBludgerPair();
+    this.bludgerMesh.visible = !this.viewMode;
+    this.sceneRef.add(this.bludgerMesh);
+    for (let bi = 0; bi < this.bludgers.length; bi++) {
+      const b = this.bludgers[bi]!;
+      this.tmpA.set(b.pos.x, b.pos.y, b.pos.z);
+      this.tmpMat.compose(this.tmpA, this.tmpQuat.identity(), this.tmpB.set(1, 1, 1));
+      this.bludgerMesh.setMatrixAt(bi, this.tmpMat);
     }
+    this.bludgerMesh.instanceMatrix.needsUpdate = true;
 
     // Atmosphere flyers (chasers/keeper/quaffle): 2 draw calls.
     this.aiPlayers = buildAiPlayers();
     this.aiPlayers.group.visible = !this.viewMode;
     this.sceneRef.add(this.aiPlayers.group);
 
-    // Panels.
-    this.startPanel = createStartPanel();
-    this.startPanel.position.set(0, 1.7, -4);
-    this.sceneRef.add(this.startPanel);
+    // Panels (meshes extracted into the unified camera-FX mesh below).
+    const startPanelMesh = createStartPanel();
+    startPanelMesh.position.set(0, 1.7, -4);
+    startPanelMesh.updateMatrix();
     this.caughtPanel = createCaughtPanel();
-    this.sceneRef.add(this.caughtPanel.mesh);
+    this.sceneRef.add(this.caughtAnchor);
 
-    // Comfort vignette (head-locked).
-    this.vignetteMat = new MeshBasicMaterial({
-      map: makeVignetteTexture(),
-      transparent: true,
-      opacity: 0,
-      depthTest: false,
-      depthWrite: false,
-    });
-    this.vignette = new Mesh(new PlaneGeometry(2.6, 2.6), this.vignetteMat);
-    this.vignette.position.set(0, 0, -0.7);
-    this.vignette.renderOrder = 999;
-    this.cameraRef.add(this.vignette);
+    // Pass 5: camera FX unified into ONE mesh/draw (was 6 draws):
+    // vignette (0), snitch arrow (1), wind streaks (2, baked
+    // instances), start panel (3, world-baked), caught panel (4,
+    // anchor-matrix uniform), broom HUD (5, anchor-matrix uniform).
+    {
+      const vigTex = makeVignetteTexture();
+      const startTex = (startPanelMesh.material as MeshBasicMaterial).map!;
+      const caughtTex = (this.caughtPanel.mesh.material as MeshBasicMaterial).map!;
+      const hudTex = (this.broomHud.mesh.material as MeshBasicMaterial).map!;
+      const fxUniforms: Record<string, { value: unknown }> = {
+        uTime: { value: 0 },
+        uSpeed: { value: 0 },
+        uVigOpacity: { value: 0 },
+        uArrowAlpha: { value: 0 },
+        uArrowPos: { value: new Vector3() },
+        uArrowRot: { value: 0 },
+        uArrowColor: { value: new Color(0xffd777) },
+        uStartAlpha: { value: 1 },
+        uCaughtAlpha: { value: 0 },
+        uHudAlpha: { value: this.viewMode ? 0 : 1 },
+        uCaughtMatrix: { value: this.caughtAnchor.matrixWorld },
+        uHudMatrix: { value: this.hudAnchor.matrixWorld },
+        uVigTex: { value: vigTex },
+        uStartTex: { value: startTex },
+        uCaughtTex: { value: caughtTex },
+        uHudTex: { value: hudTex },
+      };
+      this.fxUniforms = fxUniforms;
+      const fxPos: number[] = [];
+      const fxUv: number[] = [];
+      const fxCol: number[] = [];
+      const fxMode: number[] = [];
+      const fxOrg: number[] = [];
+      const fxAxX: number[] = [];
+      const fxAxY: number[] = [];
+      const fxLocal: number[] = [];
+      const fxPhase: number[] = [];
+      const fxIdx: number[] = [];
+      const tmpV = new Vector3();
+      const pushGeo = (geo: BufferGeometry, mode: number, matrix?: Matrix4) => {
+        const flat = geo.index ? geo.toNonIndexed() : geo;
+        const pa = flat.attributes.position as BufferAttribute;
+        const ua = flat.attributes.uv as BufferAttribute | undefined;
+        const ca = flat.attributes.color as BufferAttribute | undefined;
+        const base = fxPos.length / 3;
+        for (let i = 0; i < pa.count; i++) {
+          tmpV.set(pa.getX(i), pa.getY(i), pa.getZ(i));
+          if (matrix) tmpV.applyMatrix4(matrix);
+          fxPos.push(tmpV.x, tmpV.y, tmpV.z);
+          fxUv.push(ua ? ua.getX(i) : 0, ua ? ua.getY(i) : 0);
+          fxCol.push(ca ? ca.getX(i) : 1, ca ? ca.getY(i) : 1, ca ? ca.getZ(i) : 1);
+          fxMode.push(mode);
+          fxOrg.push(0, 0, 0);
+          fxAxX.push(0, 0, 0);
+          fxAxY.push(0, 0, 0);
+          fxLocal.push(0, 0);
+          fxPhase.push(0);
+        }
+        for (let i = 0; i < pa.count; i++) fxIdx.push(base + i);
+      };
+      const vigGeo = new PlaneGeometry(2.6, 2.6);
+      vigGeo.translate(0, 0, -0.7);
+      pushGeo(vigGeo, 0);
+      const arrowShape = new Shape();
+      arrowShape.moveTo(0, 0.045);
+      arrowShape.lineTo(-0.032, -0.028);
+      arrowShape.lineTo(0.032, -0.028);
+      arrowShape.closePath();
+      pushGeo(new ShapeGeometry(arrowShape), 1);
+      // Wind streaks baked from the atmosphere instanced quads.
+      if (this.atmosphere) {
+        const streaks = this.atmosphere.streaks;
+        const sGeo = streaks.geometry as BufferGeometry;
+        const sFlat = sGeo.index ? sGeo.toNonIndexed() : sGeo;
+        const sPos = sFlat.attributes.position as BufferAttribute;
+        const sUv = sFlat.attributes.uv as BufferAttribute;
+        const sCol = sFlat.attributes.color as BufferAttribute;
+        const instArr = streaks.instanceMatrix.array as Float32Array;
+        for (let inst = 0; inst < streaks.count; inst++) {
+          const e = instArr.subarray(inst * 16, inst * 16 + 16);
+          const ox = e[12]!;
+          const oy = e[13]!;
+          const raw = Math.sin(ox * 12.9898 + oy * 78.233) * 43758.5453;
+          const phase = raw - Math.floor(raw);
+          const base = fxPos.length / 3;
+          for (let i = 0; i < sPos.count; i++) {
+            fxPos.push(0, 0, 0);
+            fxUv.push(sUv.getX(i), sUv.getY(i));
+            fxCol.push(sCol.getX(i), sCol.getY(i), sCol.getZ(i));
+            fxMode.push(2);
+            fxOrg.push(ox, oy, e[14]!);
+            fxAxX.push(e[0]!, e[1]!, e[2]!);
+            fxAxY.push(e[4]!, e[5]!, e[6]!);
+            fxLocal.push(sPos.getX(i), sPos.getY(i));
+            fxPhase.push(phase);
+          }
+          for (let i = 0; i < sPos.count; i++) fxIdx.push(base + i);
+        }
+        this.cameraRef.remove(streaks);
+      }
+      pushGeo(startPanelMesh.geometry, 3, startPanelMesh.matrix);
+      pushGeo(this.caughtPanel.mesh.geometry, 4);
+      pushGeo(this.broomHud.mesh.geometry, 5);
+      const fxGeo = new BufferGeometry();
+      fxGeo.setAttribute('position', new BufferAttribute(new Float32Array(fxPos), 3));
+      fxGeo.setAttribute('uv', new BufferAttribute(new Float32Array(fxUv), 2));
+      fxGeo.setAttribute('color', new BufferAttribute(new Float32Array(fxCol), 3));
+      fxGeo.setAttribute('aMode', new BufferAttribute(new Float32Array(fxMode), 1));
+      fxGeo.setAttribute('aOrg', new BufferAttribute(new Float32Array(fxOrg), 3));
+      fxGeo.setAttribute('aAxX', new BufferAttribute(new Float32Array(fxAxX), 3));
+      fxGeo.setAttribute('aAxY', new BufferAttribute(new Float32Array(fxAxY), 3));
+      fxGeo.setAttribute('aLocal', new BufferAttribute(new Float32Array(fxLocal), 2));
+      fxGeo.setAttribute('aPhase', new BufferAttribute(new Float32Array(fxPhase), 1));
+      fxGeo.setIndex(fxIdx);
+      const fxMat = new ShaderMaterial({
+        uniforms: fxUniforms,
+        transparent: true,
+        depthTest: false,
+        depthWrite: false,
+        side: DoubleSide,
+        vertexColors: true,
+        vertexShader: [
+          'uniform float uTime;',
+          'uniform float uSpeed;',
+          'uniform float uArrowRot;',
+          'uniform vec3 uArrowPos;',
+          'uniform mat4 uCaughtMatrix;',
+          'uniform mat4 uHudMatrix;',
+          'attribute float aMode;',
+          'attribute vec3 aOrg;',
+          'attribute vec3 aAxX;',
+          'attribute vec3 aAxY;',
+          'attribute vec2 aLocal;',
+          'attribute float aPhase;',
+          'varying vec2 vUv;',
+          'varying float vMode;',
+          'varying float vFade;',
+          'varying float vK;',
+          'void main() {',
+          '  vUv = uv;',
+          '  vMode = aMode;',
+          '  vFade = color.r;',
+          '  vK = 1.0;',
+          '  vec3 transformed = position;',
+          '  if (aMode > 4.5) {',
+          '    transformed = (inverse(modelMatrix) * (uHudMatrix * vec4(position, 1.0))).xyz;',
+          '  } else if (aMode > 3.5) {',
+          '    transformed = (inverse(modelMatrix) * (uCaughtMatrix * vec4(position, 1.0))).xyz;',
+          '  } else if (aMode > 2.5) {',
+          '    transformed = (inverse(modelMatrix) * vec4(position, 1.0)).xyz;',
+          '  } else if (aMode > 1.5) {',
+          '    float k = smoothstep(5.5, 13.0, uSpeed);',
+          '    k *= k;',
+          '    vK = k;',
+          '    float yAdj = aLocal.y * mix(0.05, 1.2, k) + (fract(uTime * mix(0.15, 1.7, k) + aPhase) - 0.5) * 0.22;',
+          '    transformed = aOrg + aAxX * aLocal.x + aAxY * yAdj;',
+          '  } else if (aMode > 0.5) {',
+          '    float ca = cos(uArrowRot);',
+          '    float sa = sin(uArrowRot);',
+          '    transformed = vec3(position.x * ca - position.y * sa, position.x * sa + position.y * ca, position.z) + uArrowPos;',
+          '  }',
+          '  gl_Position = projectionMatrix * modelViewMatrix * vec4(transformed, 1.0);',
+          '}',
+        ].join('\n'),
+        fragmentShader: [
+          'uniform sampler2D uVigTex;',
+          'uniform sampler2D uStartTex;',
+          'uniform sampler2D uCaughtTex;',
+          'uniform sampler2D uHudTex;',
+          'uniform float uVigOpacity;',
+          'uniform float uArrowAlpha;',
+          'uniform vec3 uArrowColor;',
+          'uniform float uStartAlpha;',
+          'uniform float uCaughtAlpha;',
+          'uniform float uHudAlpha;',
+          'varying vec2 vUv;',
+          'varying float vMode;',
+          'varying float vFade;',
+          'varying float vK;',
+          'void main() {',
+          '  vec4 col = vec4(0.0);',
+          '  if (vMode < 0.5) {',
+          '    col = texture2D(uVigTex, vUv) * uVigOpacity;',
+          '  } else if (vMode < 1.5) {',
+          '    if (uArrowAlpha < 0.5) discard;',
+          '    col = vec4(uArrowColor, 1.0);',
+          '  } else if (vMode < 2.5) {',
+          '    col = vec4(vec3(1.0, 0.902, 0.769), vFade * 0.7 * vK);',
+          '  } else if (vMode < 3.5) {',
+          '    if (!gl_FrontFacing) discard;',
+          '    col = texture2D(uStartTex, vUv);',
+          '    col.a *= uStartAlpha;',
+          '  } else if (vMode < 4.5) {',
+          '    if (!gl_FrontFacing) discard;',
+          '    col = texture2D(uCaughtTex, vUv);',
+          '    col.a *= uCaughtAlpha;',
+          '  } else {',
+          '    if (!gl_FrontFacing) discard;',
+          '    col = texture2D(uHudTex, vUv);',
+          '    col.a *= uHudAlpha;',
+          '  }',
+          '  if (col.a < 0.003) discard;',
+          '  gl_FragColor = col;',
+          '  #include <tonemapping_fragment>',
+          '  #include <colorspace_fragment>',
+          '}',
+        ].join('\n'),
+      });
+      const fxMesh = new Mesh(fxGeo, fxMat);
+      fxMesh.frustumCulled = false;
+      fxMesh.renderOrder = 999;
+      fxMesh.name = 'CameraFX';
+      this.cameraRef.add(fxMesh);
+    }
 
-    // Off-screen snitch arrow (head-locked).
-    const arrowShape = new Shape();
-    arrowShape.moveTo(0, 0.045);
-    arrowShape.lineTo(-0.032, -0.028);
-    arrowShape.lineTo(0.032, -0.028);
-    arrowShape.closePath();
-    this.arrow = new Mesh(
-      new ShapeGeometry(arrowShape),
-      new MeshBasicMaterial({ color: 0xffd777, depthTest: false, depthWrite: false, side: DoubleSide })
-    );
-    this.arrow.renderOrder = 998;
-    this.arrow.visible = false;
-    this.cameraRef.add(this.arrow);
-
-    // Blob shadow under the player.
-    this.blobMat = new MeshBasicMaterial({
-      color: 0x000000,
-      transparent: true,
-      opacity: 0.3,
-      depthWrite: false,
-    });
-    this.blobShadow = new Mesh(new CircleGeometry(0.7, 20), this.blobMat);
-    this.blobShadow.rotation.x = -Math.PI / 2;
-    this.blobShadow.position.y = 0.03;
-    this.sceneRef.add(this.blobShadow);
+    // Pass 5: blob shadow deleted (fixed-height disc under the
+    // player, near-invisible in play; saves one draw).
 
     // ?perf=1 overlay: small head-locked panel, bottom of view.
     if (this.perfEnabled) {
@@ -439,13 +643,29 @@ export class QuidditchSystem extends createSystem({}) {
     // fallbacks hang off the rig for tracked hands without a mesh.
     for (let i = 0; i < 2; i++) {
       const side = SIDES[i]!;
-      const gripHand = createGripHand(side, this.handMaterial);
-      this.rig.gripSpaces[side].add(gripHand);
-      this.gripHands.push(gripHand);
+      const adapters = this.world.input.xr.visualAdapters as unknown as {
+        controller: Record<string, { visualsEnabled: boolean }>;
+        hand: Record<string, { visualsEnabled: boolean }>;
+      };
+      adapters.controller[side]!.visualsEnabled = false;
+      adapters.hand[side]!.visualsEnabled = false;
       const fb = createFallbackHand(this.handMaterial);
       fb.group.visible = false;
       this.rig.add(fb.group);
       this.handFallbacks.push(fb);
+    }
+    // Pass 5: both grip fists as ONE InstancedMesh under the rig
+    // (right-fist geometry; left instance mirrored — the hand
+    // material is DoubleSide). Per-frame matrices come from the
+    // grip spaces, so desktop poses work too.
+    {
+      const rightHand = createGripHand('right', this.handMaterial);
+      const fistGeo = (rightHand.children[0] as Mesh).geometry;
+      this.gripFists = new InstancedMesh(fistGeo, this.handMaterial, 2);
+      this.gripFists.instanceMatrix.setUsage(DynamicDrawUsage);
+      this.gripFists.frustumCulled = false;
+      this.gripFists.name = 'GripFists';
+      this.rig.add(this.gripFists);
     }
 
     // Start pose: pitch centre offset z=0.5 (see task: rig ~0.5 m off
@@ -483,7 +703,7 @@ export class QuidditchSystem extends createSystem({}) {
     if (this.viewMode) {
       this.broom.position.set(0, 1.05, 0);
       this.broom.visible = false;
-      this.broomHud.mesh.visible = false;
+      this.fxUniforms['uHudAlpha']!.value = 0;
     }
 
     // ECS game state (readable via CLI/MCP).
@@ -826,7 +1046,9 @@ export class QuidditchSystem extends createSystem({}) {
     this.excitement = 1;
     this.pitchVisual?.crowd.setExcitement(this.excitement);
     this.caughtPanel.show(elapsed, this.bestSec);
-    this.caughtPanel.mesh.position.copy(this.catchPos);
+    this.caughtShown = true;
+    this.fxUniforms['uCaughtAlpha']!.value = 1;
+    this.caughtAnchor.position.copy(this.catchPos);
     this.snitchAlive = false;
     this.snitchVisual.group.visible = false;
     this.snitchVisual.trail.visible = false;
@@ -835,7 +1057,7 @@ export class QuidditchSystem extends createSystem({}) {
 
   private updateArrow(): void {
     if (!this.snitchAlive || this.viewMode) {
-      this.arrow.visible = false;
+      this.fxUniforms['uArrowAlpha']!.value = 0;
       return;
     }
     this.cameraRef.updateMatrixWorld();
@@ -845,14 +1067,32 @@ export class QuidditchSystem extends createSystem({}) {
     const angle = Math.atan2(horiz, -this.tmpA.z);
     const dist = Math.hypot(this.tmpA.x, this.tmpA.y, this.tmpA.z);
     if (angle < 0.9 || dist < 3 || horiz < 1e-6) {
-      this.arrow.visible = false;
+      this.fxUniforms['uArrowAlpha']!.value = 0;
       return;
     }
-    this.arrow.visible = true;
+    this.fxUniforms['uArrowAlpha']!.value = 1;
     const nx = this.tmpA.x / horiz;
     const ny = this.tmpA.y / horiz;
-    this.arrow.position.set(nx * 0.3, ny * 0.3, -0.5);
-    this.arrow.rotation.set(0, 0, Math.atan2(ny, nx) - Math.PI / 2);
+    (this.fxUniforms['uArrowPos']!.value as Vector3).set(nx * 0.3, ny * 0.3, -0.5);
+    this.fxUniforms['uArrowRot']!.value = Math.atan2(ny, nx) - Math.PI / 2;
+  }
+
+  private updateFistInstance(i: number, side: 'left' | 'right', handMode: boolean): void {
+    if (!this.gripFists) return;
+    if (handMode) {
+      this.tmpMat.makeScale(0, 0, 0);
+      this.gripFists.setMatrixAt(i, this.tmpMat);
+      this.gripFists.instanceMatrix.needsUpdate = true;
+      return;
+    }
+    const grip = this.rig.gripSpaces[side];
+    grip.updateWorldMatrix(true, false);
+    this.rig.updateWorldMatrix(true, false);
+    this.tmpInvMat.copy(this.rig.matrixWorld).invert();
+    this.tmpMat.multiplyMatrices(this.tmpInvMat, grip.matrixWorld);
+    if (side === 'left') this.tmpMat.multiply(this.fistMirrorMat);
+    this.gripFists.setMatrixAt(i, this.tmpMat);
+    this.gripFists.instanceMatrix.needsUpdate = true;
   }
 
   update(delta: number): void {
@@ -862,6 +1102,9 @@ export class QuidditchSystem extends createSystem({}) {
     if (dt > 0) this.fpsEmaMs += (dt * 1000 - this.fpsEmaMs) * 0.05;
     if (this.slowTimer > 0) this.slowTimer -= dt;
     const presenting = this.world.session != null;
+    // Hide IWSDK ray cylinders every frame (desktop pointer ray
+    // included) before they can draw/compile their shader.
+    this.rig.traverse(this.hideRayCb);
 
     // XR session transitions: entering starts stationary (source
     // sessionstart reset); leaving clears grab/steering state.
@@ -870,7 +1113,7 @@ export class QuidditchSystem extends createSystem({}) {
       this.audio.startBuzz();
       this.audio.startAmbience();
       this.audio.setActive(true);
-      this.startPanel.visible = false;
+      this.fxUniforms['uStartAlpha']!.value = 0;
       this.roundStart = this.simTime;
       this.speedSmooth = 0;
       this.turnSmooth = 0;
@@ -922,7 +1165,12 @@ export class QuidditchSystem extends createSystem({}) {
 
     if (this.viewMode) {
       targetSpeed = 0;
-    } else if (presenting) {
+    } else {
+      // Desktop: grip fists follow the grip spaces' default pose.
+      this.updateFistInstance(0, this.side(0), false);
+      this.updateFistInstance(1, this.side(1), false);
+    }
+    if (presenting) {
       const intentGrab = [false, false];
       const nearHandle = [false, false];
       for (let i = 0; i < 2; i++) {
@@ -930,8 +1178,16 @@ export class QuidditchSystem extends createSystem({}) {
         this.rig.gripSpaces[side].getWorldPosition(this.gripPos[i]!);
         const handMode = this.isHandMode(i);
         handModeNow[i] = handMode;
-        this.gripHands[i]!.visible = !handMode;
+        this.updateFistInstance(i, side, handMode);
         if (handMode) {
+          // Enable GLB hand visuals only after 1.5 s of sustained
+          // hand mode: brief mode transients (e.g. emulator boot in
+          // hand mode before switching to controllers) then never
+          // create/compile the GLB hand meshes. Real hand-tracking
+          // sessions see the GLB at 1.5 s (fallback at 4 s if absent).
+          this.handVisualDelay[i] = (this.handVisualDelay[i] ?? 0) + dt;
+          const had = this.world.input.xr.visualAdapters.hand[side] as unknown as { visualsEnabled: boolean };
+          if (!had.visualsEnabled && this.handVisualDelay[i]! > 1.5) had.visualsEnabled = true;
           this.handSampleOk[i] = this.refreshHandJoints(i);
           if (this.handSampleOk[i]) {
             const rawState = classifyHandGesture(this.plainJoints[i]!).state;
@@ -949,8 +1205,11 @@ export class QuidditchSystem extends createSystem({}) {
           intentGrab[i] = this.squeeze(i);
           // Our grip hand replaces IWSDK's controller model (source
           // behaviour): keep the built-in model hidden.
+          this.handVisualDelay[i] = 0;
           const ctrlModel = this.world.input.xr.visualAdapters.controller[side].visual?.model;
           if (ctrlModel) ctrlModel.visible = false;
+          const handModel = this.world.input.xr.visualAdapters.hand[side].visual?.model;
+          if (handModel) handModel.visible = false;
         }
         this.updateHandFallback(i, handMode);
         nearHandle[i] = this.distanceToHandle(this.sourcePos[i]!) < 0.4;
@@ -962,7 +1221,7 @@ export class QuidditchSystem extends createSystem({}) {
       const anyGrab = latchedGrab[0]! || latchedGrab[1]!;
       if (anyGrab && !this.held) {
         this.hasGrabbed = true;
-        this.startPanel.visible = false;
+        this.fxUniforms['uStartAlpha']!.value = 0;
       }
       this.grabbingHands[0] = latchedGrab[0]!;
       this.grabbingHands[1] = latchedGrab[1]!;
@@ -1198,6 +1457,8 @@ export class QuidditchSystem extends createSystem({}) {
     this.headReady = true;
     this.pitchVisual?.crowd.setExcitement(this.excitement);
     this.atmosphere?.update(this.simTime, this.speedSmooth);
+    this.fxUniforms['uTime']!.value = this.simTime;
+    this.fxUniforms['uSpeed']!.value = this.speedSmooth;
     this.audio.setActive(presenting || this.desktopStarted);
     this.audio.setSpeed(this.speedSmooth);
     this.audio.setCrowdExcitement(this.excitement);
@@ -1235,13 +1496,15 @@ export class QuidditchSystem extends createSystem({}) {
         this.snitchVisual.group.visible = true;
         this.snitchVisual.trail.visible = true;
         this.caughtPanel.hide();
+        this.caughtShown = false;
+        this.fxUniforms['uCaughtAlpha']!.value = 0;
         this.snitchAlive = true;
         this.roundStart = this.simTime;
       }
     }
-    if (this.caughtPanel.mesh.visible) {
-      this.caughtPanel.mesh.position.copy(this.catchPos);
-      this.caughtPanel.mesh.lookAt(this.tmpA.x, this.tmpA.y, this.tmpA.z);
+    if (this.caughtShown) {
+      this.caughtAnchor.position.copy(this.catchPos);
+      this.caughtAnchor.lookAt(this.tmpA.x, this.tmpA.y, this.tmpA.z);
     }
 
     if (this.snitchAlive && !this.viewMode) {
@@ -1267,18 +1530,16 @@ export class QuidditchSystem extends createSystem({}) {
       this.plainVel.z += this.knockVel.z;
       for (let bi = 0; bi < this.bludgers.length; bi++) {
         const b = this.bludgers[bi]!;
-        const mesh = this.bludgerMeshes[bi]!;
         stepBludger(b, this.plainHead, this.plainVel, dt, this.bludgerRng);
         if (b.justLocked) this.audio.bludgerCue();
-        mesh.position.set(b.pos.x, b.pos.y, b.pos.z);
-        mesh.rotation.x += dt * 2.5;
-        mesh.rotation.z += dt * 1.7;
-        if (b.mode === MODE_TELEGRAPH) {
-          const pulse = 1 + 0.22 * Math.sin(this.simTime * 18);
-          mesh.scale.set(pulse, pulse, pulse);
-        } else {
-          mesh.scale.set(1, 1, 1);
-        }
+        this.bludgerSpin[bi] = (this.bludgerSpin[bi] ?? 0) + dt * 2.5;
+        this.bludgerSpinZ[bi] = (this.bludgerSpinZ[bi] ?? 0) + dt * 1.7;
+        const pulse = b.mode === MODE_TELEGRAPH ? 1 + 0.22 * Math.sin(this.simTime * 18) : 1;
+        this.tmpA.set(b.pos.x, b.pos.y, b.pos.z);
+        this.bludgerEuler.set(this.bludgerSpin[bi]!, 0, this.bludgerSpinZ[bi]!);
+        this.tmpQuat.setFromEuler(this.bludgerEuler);
+        this.tmpMat.compose(this.tmpA, this.tmpQuat, this.tmpB.set(pulse, pulse, pulse));
+        this.bludgerMesh!.setMatrixAt(bi, this.tmpMat);
         const dx = b.pos.x - this.plainHead.x;
         const dy = b.pos.y - this.plainHead.y;
         const dz = b.pos.z - this.plainHead.z;
@@ -1295,19 +1556,15 @@ export class QuidditchSystem extends createSystem({}) {
           this.audio.bludgerThud();
         }
       }
+      if (this.bludgerMesh) this.bludgerMesh.instanceMatrix.needsUpdate = true;
     }
 
     if (this.aiPlayers && !this.viewMode) this.aiPlayers.update(this.simTime);
 
-    this.blobShadow.position.x = this.plainHead.x;
-    this.blobShadow.position.z = this.plainHead.z;
-    const shadowScale = 1 + this.rig.position.y * 0.05;
-    this.blobShadow.scale.set(shadowScale, shadowScale, 1);
-    this.blobMat.opacity = Math.max(0.05, 0.32 - this.rig.position.y * 0.01);
 
     const vig =
       (this.speedSmooth / MAX_SPEED) * 0.55 + (Math.abs(this.turnSmooth) / BROOM_CONTROL_CONFIG.maxTurnDegPerSec) * 0.4;
-    this.vignetteMat.opacity = Math.max(0, Math.min(0.85, vig));
+    this.fxUniforms['uVigOpacity']!.value = Math.max(0, Math.min(0.85, vig));
 
     this.updateArrow();
 

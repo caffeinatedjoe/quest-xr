@@ -5,12 +5,20 @@
 import * as THREE from '@iwsdk/core';
 import type { Scene, Group, Mesh } from '@iwsdk/core';
 import { CASTLE_ANCHOR } from './vista.js';
+import { terrainHeight } from './terrain.js';
+import { pbrMaps } from './textures.js';
 
-const STONE = 0x8a8174;
-const ROCK = 0x5c5348;
-const SLATE = 0x3a4450;
-const SLATE_LIT = 0x6a7380;
-const WINDOW = 0xffc078;
+// Pass 3 material separation (fixing the monochrome chocolate
+// "sandcastle" of Pass 2 shot 01): warm pale limestone walls vs
+// dark blue-grey slate roofs vs dark grey basalt crag vs paler
+// weathered-grey viaduct stone — four clearly distinct values
+// before the PBR map / material tints multiply through.
+const STONE = 0xe8dcc0; // baked limestone base (map × tint darken it)
+const ROCK = 0x7d838a; // basalt/granite crag (AO brings it to ~#4B4F54)
+const SLATE = 0x3d4c5e; // dark blue-grey slate
+const SLATE_LIT = 0x5b6b7a;
+const VIADUCT = 0xa9aeb4; // pale weathered grey, reads against dark valley
+const WINDOW = 0xffbe62; // rich amber glass
 
 export type CastleVisual = {
   group: Group;
@@ -61,11 +69,6 @@ function mergeParts(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
   return out;
 }
 
-function hash01(i: number): number {
-  const x = Math.sin(i * 127.1 + 311.7) * 43758.5453;
-  return x - Math.floor(x);
-}
-
 function bakeLit(
   geo: THREE.BufferGeometry,
   hex: number,
@@ -77,24 +80,27 @@ function bakeLit(
   const nor = geo.attributes.normal as THREE.BufferAttribute;
   const n = pos.count;
   const base = new THREE.Color(hex);
-  const warm = new THREE.Color(0xffd090);
+  const warm = new THREE.Color(0xffe0b0);
   const tmp = new THREE.Color();
   const N = new THREE.Vector3();
   const arr = new Float32Array(n * 3);
   const yRef = opts.yRef ?? CASTLE_ANCHOR.y;
   const yRange = opts.yRange ?? 40;
-  const rim = opts.rim ?? 0.28;
-  const creviceK = opts.crevice ?? 0.55;
+  const rim = opts.rim ?? 0.42;
+  const creviceK = opts.crevice ?? 0.5;
   for (let i = 0; i < n; i++) {
     N.set(nor.getX(i), nor.getY(i), nor.getZ(i)).normalize();
     const ndl = Math.max(0, N.dot(sunDir));
     const y = pos.getY(i);
     const h = Math.max(0, Math.min(1, (y - yRef) / yRange));
     const down = Math.max(0, -N.y);
-    const ao = (0.52 + 0.48 * h) * (1 - down * creviceK);
+    // Brighter AO floor (0.66) + stronger warm key: the pitch-facing
+    // facades must glow sunlit while shadow sides stay cool twilight
+    // blue-grey (the hemisphere light supplies the cool fill).
+    const ao = (0.66 + 0.34 * h) * (1 - down * creviceK);
     tmp.copy(base);
     tmp.lerp(warm, ndl * rim);
-    const s = ao * (0.62 + 0.38 * ndl);
+    const s = ao * (0.72 + 0.28 * ndl);
     arr[i * 3] = tmp.r * s;
     arr[i * 3 + 1] = tmp.g * s;
     arr[i * 3 + 2] = tmp.b * s;
@@ -155,29 +161,114 @@ function makeStoneTexture(): THREE.CanvasTexture {
   return t;
 }
 
-function craggyCliff(ax: number, az: number): THREE.BufferGeometry {
-  const geo = new THREE.BoxGeometry(1, 1, 1, 14, 9, 16);
+// Faceted crag pedestal: stacked elliptical rings tapering smoothly
+// from a broad buried base to the castle plateau — monotonic slope,
+// no vertical box sides, no flat overhang shelf. Trig-noise radial
+// displacement (slow with height, so facets stay planar, not ledgy)
+// plus flat-shaded normals give multi-faceted Highland rock. The
+// broad base is buried well below terrainHeight() so the crag grows
+// out of the sculpted hill and meets it along a natural slope line.
+function cragPedestal(
+  cx: number, cz: number, baseY: number, topY: number,
+  rx: number, rz: number, seed: number, radial: number,
+  baseK: number, topK: number,
+): THREE.BufferGeometry {
+  const ringTs = [0, 0.16, 0.32, 0.47, 0.61, 0.73, 0.83, 0.91, 0.97, 1];
+  const uScale = (2 * Math.PI * rx) / 9; // stone tile every ~9 m
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const ringPoint = (t: number, j: number): [number, number, number] => {
+    const th = (j / radial) * Math.PI * 2;
+    const y = baseY + (topY - baseY) * t;
+    const taper = baseK + (topK - baseK) * Math.pow(t, 0.78);
+    const jag = 0.6 + 0.4 * (1 - t);
+    const nse = 1 + jag * (
+      0.13 * Math.sin(3 * th + seed + t * 1.4)
+      + 0.08 * Math.sin(6 * th - seed * 1.7 - t * 2.0)
+      + 0.045 * Math.sin(11 * th + seed * 2.3 + t * 3.1)
+    );
+    return [
+      cx + Math.cos(th) * rx * taper * nse,
+      y,
+      cz + Math.sin(th) * rz * taper * nse,
+    ];
+  };
+  const ringUv = (t: number, j: number): [number, number] => {
+    const y = baseY + (topY - baseY) * t;
+    return [(j / radial) * uScale, y / 9];
+  };
+  const tri = (
+    a: [number, number, number], ua: [number, number],
+    b: [number, number, number], ub: [number, number],
+    c: [number, number, number], uc: [number, number],
+  ) => {
+    positions.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
+    uvs.push(ua[0], ua[1], ub[0], ub[1], uc[0], uc[1]);
+  };
+  for (let ri = 0; ri < ringTs.length - 1; ri++) {
+    const t0 = ringTs[ri]!;
+    const t1 = ringTs[ri + 1]!;
+    for (let j = 0; j < radial; j++) {
+      const a = ringPoint(t0, j);
+      const b = ringPoint(t0, j + 1);
+      const c = ringPoint(t1, j + 1);
+      const d = ringPoint(t1, j);
+      const ua = ringUv(t0, j);
+      const ub = ringUv(t0, j + 1);
+      const uc = ringUv(t1, j + 1);
+      const ud = ringUv(t1, j);
+      tri(a, ua, d, ud, b, ub);
+      tri(b, ub, d, ud, c, uc);
+    }
+  }
+  // Slightly domed plateau cap (buildings at top=33 sit into it).
+  const center: [number, number, number] = [cx, topY + 0.8, cz];
+  const centerUv: [number, number] = [uScale / 2, (topY + 0.8) / 9];
+  const tTop = ringTs[ringTs.length - 1]!;
+  for (let j = 0; j < radial; j++) {
+    tri(ringPoint(tTop, j), ringUv(tTop, j), center, centerUv, ringPoint(tTop, j + 1), ringUv(tTop, j + 1));
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(positions), 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(uvs), 2));
+  geo.computeVertexNormals();
+  return geo;
+}
+
+// Per-vertex rocky variation on already-baked colours: patchy light/
+// dark facets, cool slate toward the top, mossy green toward the
+// buried base so the crag blends into the Highland hillside.
+function varyRock(geo: THREE.BufferGeometry, seed: number): THREE.BufferGeometry {
   const pos = geo.attributes.position as THREE.BufferAttribute;
+  const col = geo.attributes.color as THREE.BufferAttribute;
   for (let i = 0; i < pos.count; i++) {
     const x = pos.getX(i);
     const y = pos.getY(i);
     const z = pos.getZ(i);
-    const n = hash01(i * 1.7 + 3.3);
-    const n2 = hash01(i * 4.1 + 8);
-    // Taper toward a prow facing the pitch (+Z) and flare the base.
-    const prow = 1 + Math.max(0, z) * 0.22;
-    const base = 1.08 - y * 0.16;
-    let px = x * base * (0.92 + n * 0.14);
-    let py = y;
-    let pz = z * prow * (0.9 + n2 * 0.12);
-    if (y > 0.28) {
-      px += (n - 0.5) * 0.08;
-      pz += (n2 - 0.5) * 0.07;
+    const n = 0.5 + 0.5 * Math.sin(x * 0.31 + seed * 3.1) * Math.sin(z * 0.27 - seed * 1.3)
+      + 0.25 * Math.sin((x + z) * 0.11 + seed);
+    const scalar = 0.72 + 0.55 * Math.min(1, Math.max(0, n));
+    const highK = Math.max(0, Math.min(1, (y - 16) / 18));
+    const lowK = Math.max(0, Math.min(0.6, (10 - y) / 20));
+    const mr = (1 - 0.12 * highK - 0.18 * lowK) * scalar;
+    const mg = (1 - 0.03 * highK + 0.06 * lowK) * scalar;
+    const mb = (1 + 0.14 * highK - 0.28 * lowK) * scalar;
+    col.setXYZ(i, col.getX(i) * mr, col.getY(i) * mg, col.getZ(i) * mb);
+    // Mossy ledges (Pass 3): patchy green settling low on the crag
+    // and in mid-height noise pockets, so basalt reads alive.
+    const mossK = Math.max(0, Math.min(0.55,
+      ((12 - y) / 22) * 0.8 + (n > 0.62 ? (n - 0.62) * 1.1 : 0) - highK * 0.5));
+    if (mossK > 0.02) {
+      col.setXYZ(
+        i,
+        col.getX(i) * (1 - mossK) + 0.24 * mossK,
+        col.getY(i) * (1 - mossK) + 0.34 * mossK,
+        col.getZ(i) * (1 - mossK) + 0.16 * mossK,
+      );
     }
-    pos.setXYZ(i, px, py, pz);
   }
-  geo.computeVertexNormals();
-  return xform(geo, ax + 4, 16, az + 6, 0, 0.12, 0, 52, 34, 64);
+  col.needsUpdate = true;
+  return geo;
 }
 
 function battlements(
@@ -229,6 +320,12 @@ function turret(
 }
 
 export function buildCastle(scene: Scene, sunDir: THREE.Vector3): CastleVisual {
+  // Facade key light for the baked vertex colours: the real sun sits
+  // behind the castle from the stadium's view (Pass 1 silhouette), so
+  // the bake keys warm light onto the pitch-facing south-west facades
+  // (the faces the player actually sees) while the live directional +
+  // hemisphere still give cool twilight fill on the shadow sides.
+  sunDir = new THREE.Vector3(-0.48, 0.42, 0.77).normalize();
   const ax = CASTLE_ANCHOR.x;
   const az = CASTLE_ANCHOR.z;
   const top = 33;
@@ -236,42 +333,82 @@ export function buildCastle(scene: Scene, sunDir: THREE.Vector3): CastleVisual {
   const roofs: THREE.BufferGeometry[] = [];
   const windows: THREE.BufferGeometry[] = [];
 
-  // Craggy promontory + extra outcrops.
-  stone.push(bakeLit(craggyCliff(ax, az), ROCK, sunDir, { yRef: 0, yRange: 36, rim: 0.2, crevice: 0.62 }));
-  stone.push(bakeLit(xform(new THREE.ConeGeometry(14, 22, 7, 3), ax - 18, 10, az + 22, 0.15, 0.4, 0.05, 1.1, 1, 0.8), ROCK, sunDir, { yRef: 0, yRange: 28, crevice: 0.7 }));
-  stone.push(bakeLit(xform(new THREE.ConeGeometry(11, 18, 6, 2), ax + 22, 8, az + 8, -0.1, -0.3, 0.1, 1, 1, 0.85), ROCK, sunDir, { yRef: 0, yRange: 24, crevice: 0.7 }));
-  stone.push(bakeLit(box(18, 8, 16, ax + 6, 4, az + 28, 0.08, 0.2, -0.04), ROCK, sunDir, { yRef: 0, yRange: 20 }));
+  // Craggy promontory: main tapered pedestal + lower faceted spurs
+  // shouldering out of its slopes (all merged into the stone draw).
+  const rockOpts = { yRef: 0, yRange: 36, rim: 0.2, crevice: 0.62 };
+  stone.push(varyRock(bakeLit(cragPedestal(ax + 2, az - 2, -18, 33.2, 44, 37, 1.7, 22, 1.52, 0.78), ROCK, sunDir, rockOpts), 1.7));
+  stone.push(varyRock(bakeLit(cragPedestal(ax - 26, az + 26, -14, 15, 17, 14, 4.2, 14, 1.4, 0.22), ROCK, sunDir, rockOpts), 4.2));
+  stone.push(varyRock(bakeLit(cragPedestal(ax + 32, az + 24, -14, 12, 15, 12, 8.9, 14, 1.4, 0.22), ROCK, sunDir, rockOpts), 8.9));
+  stone.push(varyRock(bakeLit(cragPedestal(ax + 36, az - 14, -16, 18, 18, 15, 2.6, 14, 1.4, 0.22), ROCK, sunDir, rockOpts), 2.6));
+  stone.push(varyRock(bakeLit(cragPedestal(ax - 6, az + 58, -12, 14, 20, 13, 6.1, 14, 1.35, 0.25), ROCK, sunDir, rockOpts), 6.1));
 
-  // Arched viaduct from the valley up to the gate (pitch side, −X).
-  const vx0 = ax - 36;
-  const vz0 = az + 52;
-  const vx1 = ax - 10;
-  const vz1 = az + 14;
-  const spans = 4;
-  for (let i = 0; i < spans; i++) {
-    const t = i / (spans - 1);
-    const x = vx0 + (vx1 - vx0) * t;
-    const z = vz0 + (vz1 - vz0) * t;
-    const yTop = 8 + t * (top - 10);
-    const pierH = yTop - 1;
-    stone.push(bakeLit(box(3.2, pierH, 4.2, x, pierH / 2, z, 0, 0.32, 0), STONE, sunDir, { yRef: 0, yRange: top, rim: 0.24 }));
-    const archR = 4.4;
-    stone.push(bakeLit(
-      xform(new THREE.TorusGeometry(archR, 0.85, 6, 10, Math.PI), x + 4.2, 2.2 + t * 8, z - 3.4, Math.PI / 2, 0.32, 0, 1, 1, 1),
-      STONE, sunDir, { yRef: 0, yRange: top },
+  // Sweeping multi-arch viaduct (Pass 2): a curved stone crossing
+  // sweeping down from the gate across the valley on a quadratic
+  // bezier — segmented deck following the curve, 8 piers each
+  // extending below local terrainHeight() with footing skirts, and
+  // 7 true arch rings whose feet embed in the pier bodies. All merged
+  // into the single stone draw.
+  const vP0 = new THREE.Vector3(ax - 56, 7, az + 68);
+  const vP1 = new THREE.Vector3(ax - 42, 15, az + 36);
+  const vP2 = new THREE.Vector3(ax - 10, top - 1.2, az + 13);
+  const vPts: THREE.Vector3[] = [];
+  for (let i = 0; i <= 8; i++) {
+    const t = i / 8;
+    const u = 1 - t;
+    vPts.push(new THREE.Vector3(
+      u * u * vP0.x + 2 * u * t * vP1.x + t * t * vP2.x,
+      u * u * vP0.y + 2 * u * t * vP1.y + t * t * vP2.y,
+      u * u * vP0.z + 2 * u * t * vP1.z + t * t * vP2.z,
     ));
   }
-  const deckLen = Math.hypot(vx1 - vx0, vz1 - vz0) + 8;
-  const deckYaw = Math.atan2(vx1 - vx0, vz1 - vz0);
-  stone.push(bakeLit(
-    box(5.4, 1.2, deckLen, (vx0 + vx1) / 2, 14, (vz0 + vz1) / 2, 0.18, deckYaw, 0),
-    STONE, sunDir, { yRef: 0, yRange: top },
-  ));
-  // Parapet along the deck.
-  stone.push(bakeLit(
-    box(0.7, 1.6, deckLen * 0.92, (vx0 + vx1) / 2 - 2.2, 16, (vz0 + vz1) / 2, 0.18, deckYaw, 0),
-    STONE, sunDir, { yRef: 0, yRange: top },
-  ));
+  const segBox = (
+    a: THREE.Vector3, b: THREE.Vector3, w: number, h: number,
+  ): THREE.BufferGeometry => {
+    const len = a.distanceTo(b) + 0.9;
+    const g = new THREE.BoxGeometry(w, h, len);
+    const dummy = new THREE.Object3D();
+    dummy.position.copy(a).lerp(b, 0.5);
+    dummy.lookAt(b);
+    g.applyMatrix4(dummy.matrix);
+    return bakeLit(g, VIADUCT, sunDir, { yRef: 0, yRange: top, rim: 0.34 });
+  };
+  for (let i = 0; i < 8; i++) {
+    const p = vPts[i]!;
+    const pn = vPts[i + 1]!;
+    const yaw = Math.atan2(pn.x - p.x, pn.z - p.z);
+    const pierTop = p.y - 0.65;
+    // Piers extend below local terrainHeight() — grounded, never floating.
+    const pierBase = Math.min(-2, terrainHeight(p.x, p.z) - 4);
+    // Bolder piers (Pass 3) in pale weathered grey — the arches must
+    // read instantly against the dark valley in the castle shot.
+    stone.push(bakeLit(box(4.2, pierTop - pierBase, 5.4, p.x, (pierTop + pierBase) / 2, p.z, 0, yaw, 0), VIADUCT, sunDir, { yRef: 0, yRange: top, rim: 0.3 }));
+    stone.push(bakeLit(box(6.0, 1.9, 7.2, p.x, pierBase + 0.95, p.z, 0, yaw, 0), VIADUCT, sunDir, { yRef: 0, yRange: 14, rim: 0.18 }));
+    // Deck segment + both parapets following the curve/rise.
+    stone.push(segBox(p, pn, 6.4, 1.35));
+    const dx = pn.x - p.x;
+    const dz = pn.z - p.z;
+    const dl = Math.hypot(dx, dz) || 1;
+    const perpX = -dz / dl;
+    const perpZ = dx / dl;
+    for (const sgn of [-1, 1] as const) {
+      stone.push(segBox(
+        new THREE.Vector3(p.x + perpX * 2.85 * sgn, p.y + 1.4, p.z + perpZ * 2.85 * sgn),
+        new THREE.Vector3(pn.x + perpX * 2.85 * sgn, pn.y + 1.4, pn.z + perpZ * 2.85 * sgn),
+        0.75, 1.55,
+      ));
+    }
+    // Arch ring between this pier and the next.
+    if (i < 7) {
+      const span = p.distanceTo(pn);
+      const archR = span / 2 - 0.4;
+      const midY = (p.y + pn.y) / 2;
+      const theta = Math.atan2(dx, dz);
+      stone.push(bakeLit(
+        xform(new THREE.TorusGeometry(archR, 1.05, 6, 12, Math.PI), (p.x + pn.x) / 2, midY - 0.65 - archR + 0.5, (p.z + pn.z) / 2, 0, theta - Math.PI / 2, 0, 1, 1, 1),
+        VIADUCT, sunDir, { yRef: 0, yRange: top, rim: 0.3 },
+      ));
+    }
+  }
 
   // Curtain walls + battlements on the plateau.
   stone.push(...battlements(ax + 2, top, az + 16, 38, true, 11).map((g) => bakeLit(g, STONE, sunDir, { yRef: top, yRange: 10 })));
@@ -298,13 +435,14 @@ export function buildCastle(scene: Scene, sunDir: THREE.Vector3): CastleVisual {
   stone.push(bakeLit(box(0.8, 8, 12.4, hx + 11, top + 15.2, hz, 0, 0, -0.55), STONE, sunDir, { yRef: top, yRange: 22 }));
   // Ridge + finial.
   roofs.push(bakeLit(box(23.6, 0.45, 0.55, hx, top + 19.4, hz), SLATE_LIT, sunDir, { yRef: top + 12, yRange: 10 }));
-  // Tall lancet row on the pitch facade (+Z).
+  // Tall lancet row on the pitch facade (+Z) — enlarged in Pass 2 so
+  // the amber glass reads from the stadium 180 m away.
   for (let i = -3; i <= 3; i++) {
-    windows.push(box(1.15, 3.4, 0.22, hx + i * 2.6, top + 6.2, hz + 6.12));
-    windows.push(box(0.85, 1.7, 0.18, hx + i * 2.6, top + 10.6, hz + 6.12));
+    windows.push(box(1.3, 3.9, 0.22, hx + i * 2.6, top + 6.2, hz + 6.12));
+    windows.push(box(0.95, 1.9, 0.18, hx + i * 2.6, top + 10.8, hz + 6.12));
   }
   // Rose / great window.
-  windows.push(cyl(1.8, 1.8, 0.3, 10, hx, top + 13.4, hz + 6.15, 0));
+  windows.push(cyl(2.1, 2.1, 0.3, 10, hx, top + 13.4, hz + 6.15, 0));
 
   // Astronomy tower (tallest round keep, +X).
   const atx = ax + 16;
@@ -387,32 +525,85 @@ export function buildCastle(scene: Scene, sunDir: THREE.Vector3): CastleVisual {
     turret(stone, roofs, windows, bx, bz, top, 9, 1.7, sunDir);
   }
 
+  // Pass 2 masonry enrichment (merged into the same 3 draws):
+  // stepped side buttresses on the Great Hall gable ends, stone
+  // chimneys with caps on the hall/keep/chapel roofs, extra lit
+  // windows on the keep west face and bell-tower west face, and
+  // slate spirelets + gold balls crowning the gatehouse corners.
+  for (const sgn of [-1, 1] as const) {
+    for (const oz of [-3.4, 0, 3.4]) {
+      stone.push(bakeLit(box(2.2, 10.5, 1.5, hx + sgn * 11.6, top + 5.2, hz + oz), STONE, sunDir, { yRef: top, yRange: 18, rim: 0.34 }));
+      stone.push(bakeLit(box(2.8, 2.6, 2.0, hx + sgn * 11.8, top + 1.2, hz + oz), STONE, sunDir, { yRef: top, yRange: 10 }));
+      stone.push(bakeLit(box(1.6, 3.4, 1.5, hx + sgn * 11.4, top + 12.2, hz + oz, 0, 0, sgn * 0.42), STONE, sunDir, { yRef: top, yRange: 18 }));
+    }
+  }
+  const chimney = (cx: number, cy: number, cz: number) => {
+    stone.push(bakeLit(box(1.5, 3.6, 1.5, cx, cy, cz), STONE, sunDir, { yRef: top, yRange: 22 }));
+    roofs.push(bakeLit(box(1.9, 0.5, 1.9, cx, cy + 2.0, cz), SLATE, sunDir, { yRef: top, yRange: 22 }));
+  };
+  chimney(hx - 7.5, top + 19.6, hz);
+  chimney(hx + 8, top + 19.6, hz);
+  chimney(ax + 8, top + 18.6, az - 8);
+  chimney(btx - 8, top + 13.2, btz + 4);
+  for (let lvl = 0; lvl < 3; lvl++) {
+    windows.push(box(0.2, 1.9, 1.0, ax + 1.9, top + 5 + lvl * 4.4, az - 8 - 2.5 + lvl * 0.1));
+    windows.push(box(0.2, 1.9, 1.0, ax + 1.9, top + 6.2 + lvl * 4.4, az - 8 + 2.5));
+    windows.push(box(0.2, 1.9, 1.0, btx - 3.75, top + 7 + lvl * 6.4, btz - 1.6));
+    windows.push(box(0.2, 1.9, 1.0, btx - 3.75, top + 7 + lvl * 6.4, btz + 1.6));
+  }
+  for (const [gx, gz] of [[ax - 12.6, az + 15.8], [ax - 3.4, az + 15.8], [ax - 12.6, az + 8.2], [ax - 3.4, az + 8.2]] as [number, number][]) {
+    roofs.push(bakeLit(cone(1.15, 3.4, 6, gx, top + 13.8, gz), SLATE, sunDir, { yRef: top + 12, yRange: 10, rim: 0.3 }));
+    stone.push(bakeLit(cyl(0.16, 0.16, 1.1, 5, gx, top + 15.9, gz), 0xc9a24a, sunDir, { yRef: top + 12, yRange: 10, rim: 0.5 }));
+  }
+
+  // Pass 3 window enrichment: amber clusters on the Great Hall west
+  // gable, bell-tower east face, keep east face and gatehouse sides —
+  // the lit windows must sparkle across the valley at dusk.
+  for (const oz of [-3.2, 0, 3.2]) {
+    windows.push(box(0.2, 3.1, 1.25, hx - 11.15, top + 6.0, hz + oz));
+    windows.push(box(0.18, 1.7, 0.95, hx - 11.15, top + 10.6, hz + oz));
+  }
+  for (let lvl = 0; lvl < 4; lvl++) {
+    windows.push(box(0.2, 2.0, 1.0, btx + 3.75, top + 7 + lvl * 6.4, btz - 1.6));
+    windows.push(box(0.2, 2.0, 1.0, btx + 3.75, top + 7 + lvl * 6.4, btz + 1.6));
+    windows.push(box(0.2, 1.9, 1.0, ax + 14.05, top + 5 + lvl * 4.2, az - 8 - 2.2));
+    windows.push(box(0.2, 1.9, 1.0, ax + 14.05, top + 6.2 + lvl * 4.2, az - 8 + 2.2));
+  }
+  for (const gy2 of [top + 4.5, top + 8.5]) {
+    windows.push(box(0.2, 2.2, 1.1, ax - 13.05, gy2, az + 12));
+    windows.push(box(1.1, 2.2, 0.2, ax - 8, gy2, az + 8.05));
+  }
+
   const stoneGeo = mergeParts(stone);
   const roofGeo = mergeParts(roofs);
   const windowGeo = mergeParts(windows);
 
   const group = new THREE.Group();
   group.name = 'HogwartsCastle';
-  const stoneMesh = new THREE.Mesh(
-    stoneGeo,
-    new THREE.MeshStandardMaterial({
-      map: makeStoneTexture(),
-      roughness: 0.94,
-      metalness: 0.04,
-      vertexColors: true,
-      envMapIntensity: 0.22,
-    }),
-  );
-  const roofMesh = new THREE.Mesh(
-    roofGeo,
-    new THREE.MeshStandardMaterial({
-      color: 0xffffff,
-      roughness: 0.88,
-      metalness: 0.08,
-      vertexColors: true,
-      envMapIntensity: 0.3,
-    }),
-  );
+  const stonePbr = pbrMaps('stone', 3);
+  const stoneMat = new THREE.MeshLambertMaterial({
+    map: stonePbr.map,
+    normalMap: stonePbr.normalMap,
+    // Pale warm limestone tint (Pass 3): with the lighter baked
+    // STONE vertex colours the product lands on sunlit #B8A890
+    // sandstone — clearly lighter/warmer than slate and crag.
+    // Pass 5: Lambert (was Standard); 1.15x offsets the lost IBL.
+    vertexColors: true,
+    emissive: 0x1c1206,
+    emissiveIntensity: 0.7,
+  });
+  stoneMat.color = new THREE.Color(1.15, 1.15, 1.15);
+  const stoneMesh = new THREE.Mesh(stoneGeo, stoneMat);
+  const slatePbr = pbrMaps('slate', 3);
+  const roofMat = new THREE.MeshLambertMaterial({
+    map: slatePbr.map,
+    normalMap: slatePbr.normalMap,
+    // Blue-grey slate tint: product with the dark SLATE bake sits
+    // near #364352, contrasting crisply with the pale walls.
+    vertexColors: true,
+  });
+  roofMat.color = new THREE.Color(0xc2d2e2).multiplyScalar(1.15);
+  const roofMesh = new THREE.Mesh(roofGeo, roofMat);
   const windowMesh = new THREE.Mesh(
     windowGeo,
     new THREE.MeshBasicMaterial({

@@ -17,30 +17,48 @@
 
 import { execFile } from 'node:child_process';
 import { spawn } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
+import { writeFileSync, readdirSync, existsSync } from 'node:fs';
 
 const BUDGETS = { drawCalls: 100, triangles: 250000, textureMemMb: 64 };
 // Procedural canvas textures in the app (w x h). Texture memory is
 // estimated at RGBA8 + full mip chain (x4/3); render-stats reports
 // only the texture count, not sizes.
 const CANVAS_TEXTURES = [
-  [2048, 768], // pitch grass (polish2: larger, richer)
-  [512, 256], // stand wood planks
-  [512, 512], // tower stone
-  [256, 384], // banner fabric
-  [256, 512], // tower drape fabric
+  [2048, 768], // pitch grass (stripes/markings/baked AO+shadows)
+  [512, 512], // heraldic house-banner atlas (Pass 3, 2×2 houses)
   [1024, 640], // start panel
   [512, 256], // broom HUD
   [1024, 384], // caught panel
-  [128, 128], // snitch glow
   [256, 256], // comfort vignette
   [512, 128], // broom wood grain (hero ash/mahogany)
-  [2048, 512], // highland mountain/loch backdrop (seamless 360°)
-  [512, 512], // castle ashlar stone
-  // Phase 3 crowd / dragon / wind streaks / motes are vertex-colored
-  // or shader-only — no extra CanvasTextures.
+  [1024, 1024], // terrain macro Highlands bake (Pass 4)
+  [2048, 512], // cyclorama panorama atlas (Pass 4)
+  [512, 512], // conifer canopy for forest mounds (Pass 4)
+  // Removed in visual overhaul: stand wood / tower stone / castle stone /
+  // highland backdrop canvas textures — replaced by CC0 image PBR below.
 ];
-const textureMemMb = CANVAS_TEXTURES.reduce((a, [w, h]) => a + w * h * 4 * (4 / 3), 0) / 1048576;
+// Image textures in public/assets/ (Pass 5: KTX2 UASTC + full mips).
+// Disk files are scanned so the estimate cannot drift from what ships.
+// .ktx2 estimates at 1.0 byte/px (ASTC 4x4 on Quest 2 Adreno 650 /
+// BC7 on desktop); uncompressed webp/png/jpg at 4.0 bytes/px; both
+// with the x4/3 mip-chain factor. Canvas textures stay at 4.0 bpp.
+const IMAGE_TEXTURES = []; // [w, h, bytesPerPixel]
+{
+  const dir = 'public/assets';
+  const files = existsSync(dir) ? readdirSync(dir).filter((f) => /\.(ktx2|webp|jpe?g|png)$/i.test(f)) : [];
+  for (const f of files) {
+    // Grass albedo is never uploaded (terrain uses the baked macro
+    // canvas + tiled grass detail normal since Pass 4) and the file
+    // no longer ships; skip defensively if it ever reappears.
+    if (f.startsWith('grass_albedo_512.')) continue;
+    const sky = f.includes('2048x1024');
+    const bpp = /\.ktx2$/i.test(f) ? 1.0 : 4.0;
+    IMAGE_TEXTURES.push(sky ? [2048, 1024, bpp] : [512, 512, bpp]);
+  }
+}
+const textureMemMb =
+  CANVAS_TEXTURES.reduce((a, [w, h]) => a + w * h * 4 * (4 / 3), 0) / 1048576 +
+  IMAGE_TEXTURES.reduce((a, [w, h, bpp]) => a + w * h * bpp * (4 / 3), 0) / 1048576;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -111,8 +129,12 @@ async function main() {
   await cli(['browser', 'reload', '--input-json', '{}'], 60000).catch(() => {});
   await sleep(4000);
   const entity = await gameStateEntity();
-  await cli(['xr', 'enter', '--input-json', '{}']);
+  // Set controller mode BEFORE entering XR so the session never
+  // renders hand-mode frames (whose GLB/fallback programs would
+  // compile into the cumulative program count even though the
+  // measured steady state is controller mode).
   await cli(['xr', 'set-input-mode', '--input-json', JSON.stringify({ mode: 'controller' })]);
+  await cli(['xr', 'enter', '--input-json', '{}']);
   await sleep(2000);
   results.samples.push(await sample('xr-start', entity));
 

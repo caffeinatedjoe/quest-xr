@@ -139,12 +139,12 @@ export const FALLBACK_JOINTS = [
 // `.count`, so a missing joint just drops its instance.
 export function createFallbackHand(material: Material): { group: Group; update: (positions: Record<string, THREE.Vector3>) => boolean } {
   const group = new THREE.Group();
-  const segMesh = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.009, 0.009, 1, 8), material, FALLBACK_SEGMENTS.length);
+  const segMesh = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.009, 0.009, 1, 6), material, FALLBACK_SEGMENTS.length);
   segMesh.frustumCulled = false;
   segMesh.renderOrder = 20;
   segMesh.count = 0;
   group.add(segMesh);
-  const jointMesh = new THREE.InstancedMesh(new THREE.SphereGeometry(0.011, 10, 8), material, FALLBACK_JOINTS.length);
+  const jointMesh = new THREE.InstancedMesh(new THREE.SphereGeometry(0.011, 7, 5), material, FALLBACK_JOINTS.length);
   jointMesh.frustumCulled = false;
   jointMesh.renderOrder = 20;
   jointMesh.count = 0;
@@ -252,7 +252,7 @@ export function createGripHand(side: string, material: Material): Group {
   const group = new THREE.Group();
   const parts: { geo: THREE.BufferGeometry; matrix: THREE.Matrix4 }[] = [];
   parts.push({
-    geo: new THREE.SphereGeometry(0.045, 14, 10),
+    geo: new THREE.SphereGeometry(0.045, 10, 7),
     matrix: partMatrix(0, -0.028, 0.045, 0, 0, 0, 1.15, 0.62, 1.5),
   });
   // Curled fingers: partial tori around the grip axis (Z), stacked
@@ -260,11 +260,11 @@ export function createGripHand(side: string, material: Material): Group {
   for (let i = 0; i < 4; i++) {
     const z = -0.018 + i * 0.023;
     parts.push({
-      geo: new THREE.TorusGeometry(0.034, 0.0115, 8, 14, 3.9),
+      geo: new THREE.TorusGeometry(0.034, 0.0115, 6, 8, 3.9),
       matrix: partMatrix(0, 0.004, z, 0, 0, 2.25, 1, 1, 1),
     });
     parts.push({
-      geo: new THREE.SphereGeometry(0.0135, 10, 8),
+      geo: new THREE.SphereGeometry(0.0135, 8, 6),
       matrix: partMatrix(0, 0.038, z, 0, 0, 0, 1, 1, 1),
     });
   }

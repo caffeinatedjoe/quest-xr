@@ -34,7 +34,8 @@
           1.1,
           -2
         ]
-      }
+      },
+      "stencil": false
     },
     "features": {
       "locomotion": false,
