@@ -10,10 +10,15 @@
 
 import * as THREE from '@iwsdk/core';
 import type { Group, InstancedMesh, Mesh } from '@iwsdk/core';
-import type { Vec3Like } from './flight.js';
 import { HOUSES } from './houses.js';
+import {
+  PLAYER_COUNT,
+  flyerPosition,
+  flyerBankAngle,
+  quafflePosition,
+} from './ai-players-math.js';
 
-export const PLAYER_COUNT = 4; // 3 chasers + 1 keeper, one per House
+export { PLAYER_COUNT, flyerPosition, flyerBankAngle, quafflePosition };
 
 type Part = { geo: THREE.BufferGeometry; hex: number; shade?: number; abs?: boolean };
 
@@ -196,43 +201,6 @@ function trailGeometry(): THREE.BufferGeometry {
   return g;
 }
 
-// Position of flyer i at time t (seconds). Keeper (last) hovers by a hoop.
-export function flyerPosition(i: number, t: number, out: Vec3Like): Vec3Like {
-  if (i >= 3) {
-    out.x = 52 + Math.sin(t * 0.35) * 2.5;
-    out.y = 13.5 + Math.sin(t * 0.8) * 1.2;
-    out.z = Math.sin(t * 0.23) * 5;
-    return out;
-  }
-  const phase = i * 2.1 + t * 0.055;
-  out.x = Math.cos(phase) * 40;
-  out.z = Math.sin(phase) * 13;
-  out.y = 9 + i * 2 + Math.sin(t * 0.5 + i * 1.7) * 1.8;
-  return out;
-}
-
-// Quaffle: handed between chasers — it sits at chaser (floor(t/2.5) % 3)
-// with a small arc toward the next one near the switch.
-const scratchA = { x: 0, y: 0, z: 0 };
-const scratchB = { x: 0, y: 0, z: 0 };
-export function quafflePosition(t: number, out: Vec3Like): Vec3Like {
-  const holder = Math.floor(t / 2.5) % 3;
-  const frac = (t % 2.5) / 2.5;
-  const a = scratchA;
-  const b = scratchB;
-  flyerPosition(holder, t, a);
-  flyerPosition((holder + 1) % 3, t, b);
-  if (frac < 0.75) {
-    out.x = a.x + 0.3; out.y = a.y + 0.45; out.z = a.z;
-  } else {
-    const k = (frac - 0.75) / 0.25;
-    out.x = a.x + (b.x - a.x) * k + 0.3;
-    out.y = a.y + (b.y - a.y) * k + 0.45 + Math.sin(k * Math.PI) * 1.2;
-    out.z = a.z + (b.z - a.z) * k;
-  }
-  return out;
-}
-
 export function buildAiPlayers(): { group: Group; update: (t: number) => void } {
   const group = new THREE.Group();
   // ONE rider mesh (perf gate): robe/cape parts take the House
@@ -306,22 +274,22 @@ export function buildAiPlayers(): { group: Group; update: (t: number) => void } 
   function update(t: number): void {
     for (let i = 0; i < PLAYER_COUNT; i++) {
       flyerPosition(i, t, pos);
-      flyerPosition(i, t + 0.4, next);
+      flyerPosition(i, t + 0.08, next);
       dummy.position.set(pos.x, pos.y, pos.z);
       vNext.set(next.x, next.y, next.z);
       dummy.up.set(0, 1, 0);
       dummy.lookAt(vNext);
-      // Gentle banking into the turn (chasers sweep the ellipse,
-      // the Keeper sways on hover).
-      dummy.rotateZ(i >= 3 ? Math.sin(t * 0.8) * 0.1 : Math.sin(t * 0.35 + i * 2.1) * 0.18);
+      // Curvature-driven banking into turns (chasers carve hard around
+      // the oval ends; the Keeper leans into each patrol cut).
+      dummy.rotateZ(flyerBankAngle(i, t));
       dummy.updateMatrix();
       riders.setMatrixAt(i, dummy.matrix);
       // Air ribbon anchored at the bristle tail, length by role:
-      // chasers stream at pace, the hovering Keeper barely trails.
+      // chasers stream at match pace, the patrolling Keeper trails lightly.
       trailDummy.position.copy(dummy.position);
       trailDummy.quaternion.copy(dummy.quaternion);
       trailDummy.translateZ(-1.0);
-      trailDummy.scale.set(1, 1, i >= 3 ? 0.35 : 1.15);
+      trailDummy.scale.set(1, 1, i >= 3 ? 0.45 : 1.3);
       trailDummy.updateMatrix();
       trails.setMatrixAt(i, trailDummy.matrix);
     }
