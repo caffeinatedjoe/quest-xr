@@ -1,4 +1,4 @@
-name: Deploy Pages (root game + IWSDK next)
+name: Deploy Pages (VR Quidditch)
 
 on:
   push:
@@ -40,10 +40,9 @@ jobs:
       - name: Assemble site
         run: |
           mkdir -p _site/next
-          for f in index.html style.css *.js README.md; do
-            [ -f "$f" ] && cp "$f" _site/
-          done
-          cp -r iwsdk/dist/. _site/next/
+          cp -r iwsdk/dist/. _site/
+          # Old /next/ bookmarks land on the game at the site root.
+          printf '%s\n' '<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0; url=../"><script>location.replace("../");</script>' > _site/next/index.html
           ls -la _site _site/next
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
