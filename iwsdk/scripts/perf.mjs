@@ -33,6 +33,7 @@ const CANVAS_TEXTURES = [
   [1024, 1024], // terrain macro Highlands bake (Pass 4)
   [2048, 512], // cyclorama panorama atlas (Pass 4)
   [512, 512], // conifer canopy for forest mounds (Pass 4)
+  [128, 128], // tileable FBM flame noise (tower braziers + dragon breath)
   // Removed in visual overhaul: stand wood / tower stone / castle stone /
   // highland backdrop canvas textures — replaced by CC0 image PBR below.
 ];
