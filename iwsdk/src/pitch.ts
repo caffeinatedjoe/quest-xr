@@ -16,7 +16,7 @@ import type { Scene, Group, Mesh, InstancedMesh } from '@iwsdk/core';
 import { buildVista } from './vista.js';
 import { terrainHeight } from './terrain.js';
 import { HOUSES, houseIndexForPosition } from './houses.js';
-import { pbrMaps, assetUrl, houseAtlasTexture, initTextureLoader, skyTextureKtx2 } from './textures.js';
+import { pbrMaps, assetUrl, houseAtlasTexture, flameNoiseTexture, initTextureLoader, skyTextureKtx2 } from './textures.js';
 import type { PbrMaps } from './textures.js';
 import type { VistaVisual } from './vista.js';
 import { buildCastle } from './castle.js';
@@ -25,6 +25,7 @@ import { buildCrowd } from './crowd.js';
 import type { CrowdVisual } from './crowd.js';
 import { buildDragon } from './dragon.js';
 import type { DragonVisual } from './dragon.js';
+import { buildTowerFlameGeo } from './flame-geo.js';
 
 export const PITCH_LENGTH = 120; // long axis (x), metres
 export const PITCH_WIDTH = 45; // short axis (z), metres
@@ -1254,54 +1255,78 @@ function buildStands(
 // Pass 5 unified flame material: ONE ShaderMaterial program for the
 // tower brazier flames (aMode 0, instanced flicker), the sunbeam
 // shafts (aMode 1, uv-fade soft light) and the dragon fire cone
-// (aMode 2, instanced, uPuff radius scale). Vertex colours carry the
-// tint; additive blending, depthWrite off everywhere.
+// (aMode 2, instanced, uPuff radius scale). Procedural blackbody +
+// dual-scroll tileable noise for modes 0/2; sunbeams (mode 1) unchanged.
 function makeUnifiedFlameMaterial(
   flameTime: { value: number },
   flamePuff: { value: number },
+  noiseTex: THREE.Texture,
 ): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     transparent: true,
     depthWrite: false,
     blending: THREE.AdditiveBlending,
-    side: THREE.DoubleSide,
+    side: THREE.FrontSide,
     fog: false,
     vertexColors: true,
-    uniforms: { uTime: flameTime, uPuff: flamePuff },
+    uniforms: { uTime: flameTime, uPuff: flamePuff, uNoise: { value: noiseTex } },
     vertexShader: [
       'uniform float uTime;',
       'uniform float uPuff;',
       'attribute float aMode;',
+      'attribute float aLayer;',
       'varying vec3 vColor;',
       'varying vec2 vUv;',
       'varying float vMode;',
       'varying float vDist;',
       'varying float vZ;',
+      'varying float vPhase;',
+      'varying float vLayer;',
       'void main() {',
       '  vColor = color;',
       '  vUv = uv;',
       '  vMode = aMode;',
       '  vZ = position.z;',
+      '  vLayer = aLayer;',
       '  vec3 transformed = position;',
       '  if (aMode < 0.5) {',
       '    vec3 ipos = instanceMatrix[3].xyz;',
-      '    float ph = fract(sin(dot(ipos.xz, vec2(12.9898, 78.233))) * 43758.5453) * 6.28318;',
-      '    float fl = sin(uTime * 11.0 + ph) * 0.5 + sin(uTime * 23.0 + ph * 1.7) * 0.3;',
-      '    float tipK = clamp(transformed.y * 1.4, 0.0, 1.0);',
-      '    float ember = step(0.95, transformed.y);',
-      '    float rise = fract(uTime * 0.22 + ph * 0.37);',
-      '    transformed.y *= 1.0 + fl * 0.28 * tipK + ember * rise * 0.16;',
-      '    transformed.x += (sin(uTime * 9.0 + ph) * 0.05 + sin(uTime * 17.0 + ph) * 0.02) * tipK * (1.0 + ember * 1.8);',
-      '    transformed.z += cos(uTime * 7.3 + ph) * 0.05 * tipK * (1.0 + ember * 1.8);',
+      '    float ph = fract(sin(dot(ipos.xz, vec2(12.9898, 78.233))) * 43758.5453);',
+      '    vPhase = ph;',
+      '    float fl = sin(uTime * 11.0 + ph * 6.28318) * 0.5 + sin(uTime * 23.0 + ph * 10.7) * 0.3;',
+      '    float tipK = clamp(vUv.y, 0.0, 1.0);',
+      '    float emberK = smoothstep(0.88, 0.98, vUv.y);',
+      '    float rise = fract(uTime * 0.28 + ph * 0.37);',
+      '    transformed.y *= 1.0 + fl * 0.32 * tipK + emberK * rise * 0.22;',
+      '    transformed.x += (sin(uTime * 9.0 + ph * 6.28) * 0.06 + sin(uTime * 17.0 + ph * 4.1) * 0.025) * tipK * (1.0 + emberK * 1.6);',
+      '    transformed.z += cos(uTime * 7.3 + ph * 5.2) * 0.06 * tipK * (1.0 + emberK * 1.6);',
+      '    float curl = sin(vUv.y * 9.0 + uTime * 6.5 + ph * 6.28318) * tipK * 0.07;',
+      '    transformed.x += curl;',
       '    vec4 mv0 = modelViewMatrix * instanceMatrix * vec4(transformed, 1.0);',
       '    vDist = -mv0.z;',
       '    gl_Position = projectionMatrix * mv0;',
       '  } else if (aMode < 1.5) {',
+      '    vPhase = 0.0;',
       '    vec4 wp = modelMatrix * vec4(transformed, 1.0);',
       '    vDist = distance(wp.xyz, cameraPosition);',
       '    gl_Position = projectionMatrix * viewMatrix * wp;',
       '  } else {',
-      '    transformed.xy *= uPuff;',
+      '    float seed = fract(sin(dot(position.xyz, vec3(12.9898, 78.233, 37.719))) * 43758.5453);',
+      '    vPhase = seed;',
+      '    if (aLayer > 1.5) {',
+      '      float stream = fract(uTime * (2.2 + seed * 2.8) + seed * 1.7);',
+      '      transformed.z += stream * max(uPuff, 0.0) * 5.8;',
+      '      transformed.y += stream * 0.35 * uPuff;',
+      '      transformed.x += sin(uTime * (11.0 + seed * 7.0) + seed * 6.28318) * 0.18 * uPuff;',
+      '      transformed *= 0.35 + stream * 0.25;',
+      '    } else {',
+      '      float along = clamp((transformed.z + 0.2) / 7.2, 0.0, 1.0);',
+      '      float bulge = sin(along * 3.14159) * 0.12 * uPuff;',
+      '      transformed.x *= uPuff + bulge;',
+      '      transformed.y *= uPuff * (1.0 - aLayer * 0.12) + bulge * 0.6;',
+      '      transformed.x += sin(along * 8.0 + uTime * 9.5 + seed * 6.28) * along * 0.14 * uPuff;',
+      '      transformed.y += cos(along * 6.0 + uTime * 7.0) * along * 0.1 * uPuff;',
+      '    }',
       '    vec4 mv2 = modelViewMatrix * instanceMatrix * vec4(transformed, 1.0);',
       '    vDist = -mv2.z;',
       '    gl_Position = projectionMatrix * mv2;',
@@ -1311,13 +1336,42 @@ function makeUnifiedFlameMaterial(
     fragmentShader: [
       'uniform float uTime;',
       'uniform float uPuff;',
+      'uniform sampler2D uNoise;',
       'varying vec3 vColor;',
       'varying vec2 vUv;',
       'varying float vMode;',
       'varying float vDist;',
       'varying float vZ;',
+      'varying float vPhase;',
+      'varying float vLayer;',
+      'vec3 blackbodyHeat(float t) {',
+      '  t = clamp(t, 0.0, 1.0);',
+      '  vec3 smoke = vec3(0.10, 0.035, 0.028);',
+      '  vec3 deep = vec3(0.72, 0.10, 0.025);',
+      '  vec3 rich = vec3(1.0, 0.38, 0.06);',
+      '  vec3 core = vec3(1.0, 0.94, 0.78);',
+      '  if (t < 0.22) return mix(smoke, deep, t / 0.22);',
+      '  if (t < 0.52) return mix(deep, rich, (t - 0.22) / 0.30);',
+      '  if (t < 0.82) return mix(rich, core, (t - 0.52) / 0.30);',
+      '  return core;',
+      '}',
       'void main() {',
-      '  if (vMode < 0.5) { gl_FragColor = vec4(vColor, 0.92); return; }',
+      '  if (vMode < 0.5) {',
+      '    vec2 uvSlow = vUv * vec2(1.6, 2.4) + vec2(vPhase * 0.41, -uTime * 0.17 - vPhase * 1.9);',
+      '    float nSlow = texture2D(uNoise, uvSlow).r;',
+      '    vec2 uvFast = vUv * vec2(3.1, 4.6) + vec2(nSlow * 0.26 + vPhase * 0.27, -uTime * 0.58 - vPhase * 0.83);',
+      '    float nFast = texture2D(uNoise, uvFast).g;',
+      '    float n = clamp(nSlow * 0.42 + nFast * 0.58, 0.0, 1.0);',
+      '    float rib = smoothstep(0.02, 0.20, vUv.x) * smoothstep(0.98, 0.76, vUv.x);',
+      '    float h = vUv.y;',
+      '    float tongue = smoothstep(0.52, 0.96, h) * max(n - 0.32, 0.0) * 2.1;',
+      '    float heat = clamp(h * (0.74 + n * 0.38) + tongue * rib, 0.0, 1.0);',
+      '    vec3 fire = blackbodyHeat(heat);',
+      '    float a = rib * smoothstep(0.0, 0.07, h) * (0.48 + heat * 0.52);',
+      '    a *= smoothstep(1.02, 0.68, h + n * 0.14);',
+      '    gl_FragColor = vec4(fire * vColor, a * 0.94);',
+      '    return;',
+      '  }',
       '  if (vMode < 1.5) {',
       '    float edge = pow(sin(vUv.x * 3.14159), 2.0);',
       '    float len = smoothstep(0.0, 0.30, vUv.y) * (0.35 + 0.65 * vUv.y);',
@@ -1327,10 +1381,29 @@ function makeUnifiedFlameMaterial(
       '    gl_FragColor = vec4(vColor, a);',
       '    return;',
       '  }',
-      '  float t2 = clamp((vZ + 3.5) / 7.0, 0.0, 1.0);',
-      '  float tip2 = 1.0 - t2;',
-      '  float flick2 = 0.85 + 0.15 * sin(uTime * 31.0 + t2 * 14.0);',
-      '  gl_FragColor = vec4(vColor, 0.55 * pow(tip2, 1.4) * flick2 * uPuff);',
+      '  if (vLayer > 1.5) {',
+      '    float spark = 0.72 + 0.28 * sin(uTime * 38.0 + vPhase * 12.56636);',
+      '    vec3 sc = vec3(1.0, 0.68, 0.28) * spark;',
+      '    gl_FragColor = vec4(sc * vColor, uPuff * 0.82);',
+      '    return;',
+      '  }',
+      '  float along = clamp((vZ + 0.15) / 7.5, 0.0, 1.0);',
+      '  vec2 jetUv = vec2(vUv.x + sin(along * 6.28318 + uTime * 1.8) * 0.04, along);',
+      '  vec2 uvSlow2 = jetUv * vec2(1.2, 3.8) + vec2(vPhase * 0.33, -uTime * 0.72 - vPhase);',
+      '  float nW = texture2D(uNoise, uvSlow2).r;',
+      '  vec2 uvFast2 = jetUv * vec2(2.8, 6.2) + vec2(nW * 0.31, -uTime * 1.35 - vPhase * 0.6);',
+      '  float nF = texture2D(uNoise, uvFast2).g;',
+      '  float nJet = clamp(nW * 0.4 + nF * 0.6, 0.0, 1.0);',
+      '  float shell = clamp(1.0 - vLayer, 0.0, 1.0);',
+      '  float heat2 = clamp((1.0 - along * 0.92) * (0.88 + nJet * 0.28) - vLayer * 0.22, 0.0, 1.0);',
+      '  vec3 fire2 = blackbodyHeat(heat2);',
+      '  float tipSmoke = smoothstep(0.48, 0.96, along) * (0.7 - nJet * 0.35);',
+      '  fire2 = mix(fire2, vec3(0.06, 0.02, 0.018), tipSmoke);',
+      '  float rim = smoothstep(0.02, 0.18, vUv.x) * smoothstep(0.98, 0.74, vUv.x);',
+      '  float a2 = rim * (0.38 + heat2 * 0.55) * uPuff;',
+      '  a2 *= smoothstep(1.05, 0.55, along + nJet * 0.1);',
+      '  a2 *= 0.92 + shell * 0.12;',
+      '  gl_FragColor = vec4(fire2 * vColor, a2);',
       '}',
     ].join('\n'),
   });
@@ -1369,59 +1442,13 @@ function buildTowers(
   const drapeGeo = makeFlagGeometry(1.9, 15, 3, 5, 'point');
   const pennantGeo = makeFlagGeometry(1.3, 3.2, 3, 4, 'notch');
 
-  // Brazier flames: merged two-cone fire (bright core inside orange
-  // outer tongue) + three baked ember tetrahedra stacked above the
-  // tip, all in ONE instanced geometry with vertex colours and a GPU
-  // flicker/ember-dance shader (1 draw, additive, no alphaTest).
-  // Ember verts (local y > 0.95) sway wider and pulse upward.
+  // Brazier flames: three crossed curved ribbons + ember tris (true 3D
+  // stereo parallax), explicit aMode 0, blackbody+noise fragment path.
   const flameTime = { value: 0 };
   timeUniforms.push(flameTime);
-  const flamePart = (r: number, h: number, yOff: number, cr: number, cg: number, cb: number): THREE.BufferGeometry => {
-    const g = new THREE.ConeGeometry(r, h, 6, 1, true).toNonIndexed();
-    g.translate(0, yOff, 0);
-    const n = (g.attributes.position as THREE.BufferAttribute).count;
-    const colA = new Float32Array(n * 3);
-    for (let i = 0; i < n; i++) { colA[i * 3] = cr; colA[i * 3 + 1] = cg; colA[i * 3 + 2] = cb; }
-    g.setAttribute('color', new THREE.BufferAttribute(colA, 3));
-    return g;
-  };
-  const flameMerge = (parts: THREE.BufferGeometry[]): THREE.BufferGeometry => {
-    let total = 0;
-    for (const p of parts) total += (p.attributes.position as THREE.BufferAttribute).count;
-    const posA = new Float32Array(total * 3);
-    const colA = new Float32Array(total * 3);
-    let off = 0;
-    for (const p of parts) {
-      const n = (p.attributes.position as THREE.BufferAttribute).count;
-      posA.set((p.attributes.position as THREE.BufferAttribute).array as Float32Array, off * 3);
-      colA.set((p.attributes.color as THREE.BufferAttribute).array as Float32Array, off * 3);
-      off += n;
-    }
-    const out = new THREE.BufferGeometry();
-    out.setAttribute('position', new THREE.BufferAttribute(posA, 3));
-    out.setAttribute('color', new THREE.BufferAttribute(colA, 3));
-    return out;
-  };
-  const emberPart = (ex: number, ey: number, ez: number): THREE.BufferGeometry => {
-    const g = new THREE.TetrahedronGeometry(0.05);
-    g.translate(ex, ey, ez);
-    const n = (g.attributes.position as THREE.BufferAttribute).count;
-    const colA = new Float32Array(n * 3);
-    for (let i = 0; i < n; i++) { colA[i * 3] = 1.0; colA[i * 3 + 1] = 0.62; colA[i * 3 + 2] = 0.22; }
-    g.setAttribute('color', new THREE.BufferAttribute(colA, 3));
-    return g;
-  };
-  const flameGeo = flameMerge([
-    flamePart(0.27, 0.9, 0.45, 1.0, 0.48, 0.1),
-    flamePart(0.14, 0.55, 0.5, 1.0, 0.85, 0.42),
-    emberPart(0, 1.08, 0),
-    emberPart(0.07, 1.42, 0.04),
-    emberPart(-0.05, 1.78, -0.03),
-  ]);
-  // Pass 5 unified flame ShaderMaterial (tower flames + sunbeams +
-  // dragon cone share ONE program; aMode selects the vertex path).
+  const flameGeo = buildTowerFlameGeo();
   const flamePuff = { value: 1 };
-  const flameMat = makeUnifiedFlameMaterial(flameTime, flamePuff);
+  const flameMat = makeUnifiedFlameMaterial(flameTime, flamePuff, flameNoiseTexture());
   const flames = new THREE.InstancedMesh(flameGeo, flameMat, COUNT * 4);
   flames.renderOrder = 6;
 
@@ -1567,7 +1594,8 @@ function buildTowers(
     for (const [ox, oz] of [[-3.2, -3.2], [3.2, -3.2], [-3.2, 3.2], [3.2, 3.2]] as [number, number][]) {
       const bx = cx + ox * ws;
       const bz = cz + oz * ws;
-      putTrim(bx, topY + 2.12, bz, 0, 0.58 * ws, 0.34, 0.58 * ws, IRON);
+      // Warm fire-bounce vertex tint on the iron bowl (no dynamic lights).
+      putTrim(bx, topY + 2.12, bz, 0, 0.58 * ws, 0.34, 0.58 * ws, 0x4c3828);
       m.makeScale(1, 1, 1);
       m.setPosition(bx, topY + 2.28, bz);
       flames.setMatrixAt(fli++, m);
@@ -1712,13 +1740,27 @@ function buildSunbeams(scene: Scene, flameMat: THREE.ShaderMaterial): THREE.Inst
     positions.push(a.x, a.y, a.z, c.x, c.y, c.z, d.x, d.y, d.z);
     uvs.push(0, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0, 0);
   }
+  // FrontSide flame material: duplicate each tri with reversed winding.
+  const dupPos = [...positions];
+  const dupUv = [...uvs];
+  for (let i = 0; i < positions.length; i += 9) {
+    dupPos.push(
+      positions[i]!, positions[i + 1]!, positions[i + 2]!,
+      positions[i + 6]!, positions[i + 7]!, positions[i + 8]!,
+      positions[i + 3]!, positions[i + 4]!, positions[i + 5]!,
+    );
+  }
+  for (let i = 0; i < uvs.length; i += 6) {
+    dupUv.push(uvs[i]!, uvs[i + 1]!, uvs[i + 4]!, uvs[i + 5]!, uvs[i + 2]!, uvs[i + 3]!);
+  }
   const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(positions), 3));
-  geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(uvs), 2));
-  const vertCount = positions.length / 3;
-  geo.setAttribute('aMode', new THREE.BufferAttribute(new Float32Array(vertCount).fill(1), 1));
-  const beamCol = new Float32Array(vertCount * 3);
-  for (let i = 0; i < vertCount; i++) {
+  geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(dupPos), 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(dupUv), 2));
+  const vertCount2 = dupPos.length / 3;
+  geo.setAttribute('aMode', new THREE.BufferAttribute(new Float32Array(vertCount2).fill(1), 1));
+  geo.setAttribute('aLayer', new THREE.BufferAttribute(new Float32Array(vertCount2), 1));
+  const beamCol = new Float32Array(vertCount2 * 3);
+  for (let i = 0; i < vertCount2; i++) {
     beamCol[i * 3] = 1.0;
     beamCol[i * 3 + 1] = 0.85;
     beamCol[i * 3 + 2] = 0.63;

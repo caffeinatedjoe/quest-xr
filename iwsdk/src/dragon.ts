@@ -8,6 +8,7 @@
 import * as THREE from '@iwsdk/core';
 import type { Group, Mesh, Scene } from '@iwsdk/core';
 import { CASTLE_ANCHOR } from './vista.js';
+import { buildDragonFlameGeo } from './flame-geo.js';
 
 export type DragonVisual = {
   group: Group;
@@ -202,7 +203,7 @@ function dragonGeometry(sunDir: THREE.Vector3): THREE.BufferGeometry {
   return geo;
 }
 
-function makeDragonMaterial(uTime: { value: number }): THREE.MeshLambertMaterial {
+function makeDragonMaterial(uTime: { value: number }, uPuff: { value: number }): THREE.MeshLambertMaterial {
   const mat = new THREE.MeshLambertMaterial({
     // Pass 3: less metal (was reading near-black), warmer env lift
     // and a faint sunset emissive so the silhouette stays dramatic
@@ -216,15 +217,17 @@ function makeDragonMaterial(uTime: { value: number }): THREE.MeshLambertMaterial
   mat.color = new THREE.Color(1.15, 1.15, 1.15);
   mat.onBeforeCompile = (shader) => {
     shader.uniforms['uTime'] = uTime;
+    shader.uniforms['uPuff'] = uPuff;
     shader.vertexShader = shader.vertexShader
       .replace(
         '#include <common>',
-        '#include <common>\nuniform float uTime;',
+        '#include <common>\nuniform float uTime;\nuniform float uPuff;\nvarying float vMouthHeat;',
       )
       .replace(
         '#include <begin_vertex>',
         [
           '#include <begin_vertex>',
+          '  vMouthHeat = smoothstep(5.05, 5.88, position.z) * smoothstep(1.05, 0.28, abs(position.y - 0.52));',
           '{',
           '  float span = abs(position.x);',
           '  float amp = smoothstep(0.45, 9.2, span);',
@@ -248,8 +251,17 @@ function makeDragonMaterial(uTime: { value: number }): THREE.MeshLambertMaterial
           '}',
         ].join('\n'),
       );
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        '#include <common>\nuniform float uPuff;\nvarying float vMouthHeat;',
+      )
+      .replace(
+        'vec3 totalEmissiveRadiance = emissive;',
+        'vec3 totalEmissiveRadiance = emissive + vec3(1.0, 0.38, 0.06) * vMouthHeat * uPuff * 1.15;',
+      );
   };
-  mat.customProgramCacheKey = () => 'quest-dragon-v1';
+  mat.customProgramCacheKey = () => 'quest-dragon-v2';
   return mat;
 }
 
@@ -284,27 +296,15 @@ export function dragonOrbit(
   return out;
 }
 
-// Periodic flame puff: additive cone from the jaws, alpha fading
-// along its length in the fragment shader, envelope driven per-frame
-// in update() (one draw, no alphaTest, depthWrite off).
+// Nested flame shells + GPU-streamed sparks (one draw, mode 2 shader).
 function makeFlame(
   flameMat: THREE.ShaderMaterial,
   flamePuff: { value: number },
 ): { mesh: THREE.InstancedMesh; puff: { value: number } } {
-  const geo = new THREE.ConeGeometry(1.05, 7, 10, 1, true);
-  geo.rotateX(Math.PI / 2); // tip forward (+Z local, the nose dir)
-  const n = (geo.attributes.position as THREE.BufferAttribute).count;
-  geo.setAttribute('aMode', new THREE.BufferAttribute(new Float32Array(n).fill(2), 1));
-  const colA = new Float32Array(n * 3);
-  for (let i = 0; i < n; i++) {
-    colA[i * 3] = 1.0;
-    colA[i * 3 + 1] = 0.60;
-    colA[i * 3 + 2] = 0.235;
-  }
-  geo.setAttribute('color', new THREE.BufferAttribute(colA, 3));
+  const geo = buildDragonFlameGeo();
   const mesh = new THREE.InstancedMesh(geo, flameMat, 1);
   mesh.setMatrixAt(0, new THREE.Matrix4());
-  mesh.position.set(0, 0.62, 9.2);
+  mesh.position.set(0, 0.56, 5.75);
   mesh.renderOrder = 6;
   mesh.frustumCulled = false;
   mesh.visible = false;
@@ -318,7 +318,7 @@ export function buildDragon(
 ): DragonVisual {
   const uTime = { value: 0 };
   const geo = dragonGeometry(sunDir);
-  const mat = makeDragonMaterial(uTime);
+  const mat = makeDragonMaterial(uTime, flamePuff);
   const mesh = new THREE.Mesh(geo, mat);
   mesh.castShadow = false;
   mesh.receiveShadow = false;

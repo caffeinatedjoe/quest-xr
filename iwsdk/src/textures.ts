@@ -506,6 +506,62 @@ export function canopyTexture(): Texture {
   return t;
 }
 
+// 128×128 seamless tileable FBM in RGBA (slow warp / fast detail / aux /
+// curl). Uploaded once; sampled by the unified flame ShaderMaterial.
+let flameNoiseCache: Texture | null = null;
+
+export function flameNoiseTexture(): Texture {
+  if (flameNoiseCache) return flameNoiseCache;
+  const S = 128;
+  const cv = document.createElement('canvas');
+  cv.width = S;
+  cv.height = S;
+  const img = cv.getContext('2d')!.createImageData(S, S);
+  const TAU = Math.PI * 2;
+  const hash = (i: number, j: number): number => {
+    const x = Math.sin(i * 127.1 + j * 311.7) * 43758.5453;
+    return x - Math.floor(x);
+  };
+  const fbm = (u: number, v: number, oct: number): number => {
+    let sum = 0;
+    let amp = 0.55;
+    for (let o = 0; o < oct; o++) {
+      const fu = u * Math.pow(2, o);
+      const fv = v * Math.pow(2, o);
+      const a = hash(o * 3 + 1, 0) * TAU;
+      const b = hash(0, o * 5 + 2) * TAU;
+      sum += amp * (0.5 + 0.5 * Math.sin(TAU * fu + a + 0.7 * Math.sin(TAU * fv + b)));
+      amp *= 0.5;
+    }
+    return sum;
+  };
+  for (let y = 0; y < S; y++) {
+    for (let x = 0; x < S; x++) {
+      const u = x / S;
+      const v = y / S;
+      const r = fbm(u, v, 4);
+      const g = fbm(u + 0.37, v + 0.19, 3);
+      const b = fbm(u * 1.3 + 0.11, v * 1.1 + 0.43, 2);
+      const a = 0.5 + 0.5 * Math.sin(TAU * (u * 3 + v * 5) + fbm(v, u, 2) * 4.2);
+      const i = (y * S + x) * 4;
+      img.data[i] = Math.floor(r * 255);
+      img.data[i + 1] = Math.floor(g * 255);
+      img.data[i + 2] = Math.floor(b * 255);
+      img.data[i + 3] = Math.floor(Math.max(0, Math.min(1, a)) * 255);
+    }
+  }
+  cv.getContext('2d')!.putImageData(img, 0, 0);
+  const t = new THREE.CanvasTexture(cv);
+  t.wrapS = THREE.RepeatWrapping;
+  t.wrapT = THREE.RepeatWrapping;
+  t.colorSpace = THREE.NoColorSpace;
+  t.generateMipmaps = true;
+  t.minFilter = THREE.LinearMipmapLinearFilter;
+  t.magFilter = THREE.LinearFilter;
+  flameNoiseCache = t;
+  return t;
+}
+
 export async function skyTextureKtx2(): Promise<Texture> {
   const key = 'sky-hdri';
   const hit = cache.get(key);
