@@ -924,5 +924,127 @@ function integrateHeldYaw(yawOffsetDeg, seconds, extraReachM = 0) {
   check("hand drop + handle tilt still full dive (dominant, not cancelled)", both.pitchDeg === -35, r3(both.pitchDeg));
 }
 
+// --- VR bidirectional loop curve (pre-quaternion rig-yaw-only flight) ---
+{
+  check("loop curve config deadzone 8°, max rate 24°/s", cfg.loopCurvePitchDeadzoneDeg === 8 && cfg.loopCurveMaxRateDegPerSec === 24);
+  let curve = 0;
+  const dt = 1 / 72;
+  curve = C.stepPitchCurveDeg(curve, 5, 10, true, dt, cfg);
+  check("level pitch +5° (inside deadzone) does not integrate curve", curve === 0, r3(curve));
+  curve = C.stepPitchCurveDeg(curve, -5, 10, true, dt, cfg);
+  check("level pitch -5° (inside deadzone) does not integrate curve", curve === 0, r3(curve));
+  curve = C.stepPitchCurveDeg(curve, -25, 10, true, dt, cfg);
+  const pitchDown = -25;
+  const signedFracDown = -1 * ((Math.abs(pitchDown) - 8) / (cfg.pitchSaturateDeg - 8));
+  const expectedDown = 24 * signedFracDown * (10 / cfg.maxSpeedMps) * dt;
+  check("diving pitch <-8° integrates negative curve", curve < 0 && near(curve, expectedDown, 1e-6), r3(curve));
+  const velLevel = C.broomFlightVelocity({ x: 0, y: 0, z: -1 }, 0, 10, cfg, undefined, 0);
+  check("curve 0 at neutral pitch uses legacy horiz flight", near(velLevel.z, -10, 1e-9) && velLevel.y === 0, JSON.stringify({ y: r3(velLevel.y), z: r3(velLevel.z) }));
+}
+{
+  let curve = 0;
+  const dt = 1 / 72;
+  const pitchUp = 35;
+  const spd = 14;
+  curve = C.stepPitchCurveDeg(curve, pitchUp, spd, true, dt, cfg);
+  const expectedRate = 24 * ((pitchUp - 8) / (cfg.pitchSaturateDeg - 8)) * (spd / cfg.maxSpeedMps);
+  check("full upward aim at full speed ~24°/s integrated", near(curve, expectedRate * dt, 1e-6), `curve=${r3(curve)} rate≈${r3(expectedRate)}`);
+  curve = 0;
+  for (let i = 0; i < Math.ceil(16 / dt); i++) {
+    curve = C.stepPitchCurveDeg(curve, pitchUp, spd, true, dt, cfg);
+  }
+  check("~16 s full upward hold sweeps past 360°", curve >= 350, r3(curve));
+  let prevVy = 0;
+  let prevVz = 0;
+  for (let deg = 1; deg <= 360; deg += 5) {
+    const vel = C.broomFlightVelocity({ x: 0, y: 0, z: -1 }, pitchUp, spd, cfg, undefined, deg);
+    check(`arc vel at curve ${deg}° finite`, Number.isFinite(vel.y) && Number.isFinite(vel.z));
+    if (deg > 1) {
+      const jump = Math.abs(vel.y - prevVy) + Math.abs(vel.z - prevVz);
+      check(`arc vel smooth every 5°`, jump < 2.5, `deg=${deg} jump=${r3(jump)}`);
+    }
+    prevVy = vel.y;
+    prevVz = vel.z;
+  }
+  const vel90 = C.broomFlightVelocity({ x: 0, y: 0, z: -1 }, 0, spd, cfg, undefined, 90);
+  check("90° loop curve alone: mostly vertical climb", Math.abs(vel90.z) < 1 && vel90.y > 10, JSON.stringify({ y: r3(vel90.y), z: r3(vel90.z) }));
+}
+{
+  let curve = 0;
+  const dt = 1 / 72;
+  const pitchDown = -35;
+  const spd = 14;
+  curve = C.stepPitchCurveDeg(curve, pitchDown, spd, true, dt, cfg);
+  const expectedRate = -24 * ((Math.abs(pitchDown) - 8) / (cfg.pitchSaturateDeg - 8)) * (spd / cfg.maxSpeedMps);
+  check("full downward aim at full speed integrates negative ~24°/s", near(curve, expectedRate * dt, 1e-6), `curve=${r3(curve)}`);
+  curve = 0;
+  for (let i = 0; i < Math.ceil(16 / dt); i++) {
+    curve = C.stepPitchCurveDeg(curve, pitchDown, spd, true, dt, cfg);
+  }
+  check("~16 s full downward hold sweeps past -360°", curve <= -350, r3(curve));
+  let prevVy = 0;
+  let prevVz = 0;
+  for (let deg = -1; deg >= -360; deg -= 5) {
+    const vel = C.broomFlightVelocity({ x: 0, y: 0, z: -1 }, pitchDown, spd, cfg, undefined, deg);
+    check(`downward arc vel at curve ${deg}° finite`, Number.isFinite(vel.y) && Number.isFinite(vel.z));
+    if (deg < -1) {
+      const jump = Math.abs(vel.y - prevVy) + Math.abs(vel.z - prevVz);
+      check(`downward arc vel smooth every 5°`, jump < 2.5, `deg=${deg} jump=${r3(jump)}`);
+    }
+    prevVy = vel.y;
+    prevVz = vel.z;
+  }
+  const velNeg90 = C.broomFlightVelocity({ x: 0, y: 0, z: -1 }, 0, spd, cfg, undefined, -90);
+  check("-90° loop curve alone: mostly vertical dive", Math.abs(velNeg90.z) < 1 && velNeg90.y < -10, JSON.stringify({ y: r3(velNeg90.y), z: r3(velNeg90.z) }));
+}
+{
+  let curve = 50;
+  const dt = 0.05;
+  for (let i = 0; i < 80; i++) {
+    curve = C.stepPitchCurveDeg(curve, 0, 10, false, dt, cfg);
+  }
+  check("grip released decays positive loop curve toward 0", Math.abs(curve) < 2, r3(curve));
+  curve = -50;
+  for (let i = 0; i < 80; i++) {
+    curve = C.stepPitchCurveDeg(curve, 0, 10, false, dt, cfg);
+  }
+  check("grip released decays negative loop curve toward 0", Math.abs(curve) < 2, r3(curve));
+  curve = 40;
+  for (let i = 0; i < 80; i++) {
+    curve = C.stepPitchCurveDeg(curve, 5, 10, true, dt, cfg);
+  }
+  check("pitch leveled (inside deadzone) decays positive curve toward 0", Math.abs(curve) < 2, r3(curve));
+  curve = -40;
+  for (let i = 0; i < 80; i++) {
+    curve = C.stepPitchCurveDeg(curve, -5, 10, true, dt, cfg);
+  }
+  check("pitch leveled decays negative curve toward 0", Math.abs(curve) < 2, r3(curve));
+}
+{
+  let curve = 0;
+  const dt = 1 / 72;
+  for (let i = 0; i < 240; i++) {
+    curve = C.stepPitchCurveDeg(curve, 35, 0, true, dt, cfg);
+  }
+  check("hovering at speed 0 does not accumulate curve", curve === 0, r3(curve));
+}
+{
+  const session = C.createBroomSession();
+  check("session loopCurveDeg starts at 0", session.loopCurveDeg === 0);
+  session.loopCurveDeg = 45;
+  C.resetBroomSession(session);
+  check("resetBroomSession clears loopCurveDeg", session.loopCurveDeg === 0);
+}
+{
+  const velArc = C.broomFlightVelocity({ x: 0, y: 0, z: -1 }, 20, 10, cfg, undefined, 70);
+  const rad = (20 + 70) * Math.PI / 180;
+  check("arc mode vHoriz/vVert from effective pitch (+curve)", near(velArc.z, -10 * Math.cos(rad), 1e-6) && near(velArc.y, 10 * Math.sin(rad), 1e-6), JSON.stringify({ y: r3(velArc.y), z: r3(velArc.z) }));
+  const velArcDown = C.broomFlightVelocity({ x: 0, y: 0, z: -1 }, -20, 10, cfg, undefined, -70);
+  const radDown = (-20 + -70) * Math.PI / 180;
+  check("arc mode vHoriz/vVert from effective pitch (-curve)", near(velArcDown.z, -10 * Math.cos(radDown), 1e-6) && near(velArcDown.y, 10 * Math.sin(radDown), 1e-6), JSON.stringify({ y: r3(velArcDown.y), z: r3(velArcDown.z) }));
+  const velDive = C.broomFlightVelocity({ x: 0, y: 0, z: -1 }, -35, 0, cfg, undefined, 0);
+  check("curve 0 preserves fast hover dive", velDive.y <= -8, r3(velDive.y));
+}
+
 console.log("passed " + pass + ", failed " + fail);
 if (fail > 0) process.exitCode = 1;

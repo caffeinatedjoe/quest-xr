@@ -135,6 +135,10 @@ export interface BroomControlConfig {
   maxSpeedMps: number;
   maxTurnDegPerSec: number;
   triggerBoostMaxMps: number;
+  // VR upward loop curve: pitch deadzone before curve integrates (deg).
+  loopCurvePitchDeadzoneDeg: number;
+  // Peak loop-curve integration rate at full upward aim & full speed (deg/s).
+  loopCurveMaxRateDegPerSec: number;
 }
 
 export const BROOM_CONTROL_CONFIG: BroomControlConfig = {
@@ -166,6 +170,8 @@ export const BROOM_CONTROL_CONFIG: BroomControlConfig = {
   maxSpeedMps: 14,
   maxTurnDegPerSec: 120,
   triggerBoostMaxMps: 4,
+  loopCurvePitchDeadzoneDeg: 8,
+  loopCurveMaxRateDegPerSec: 24,
 };
 
 export function clampNum(v: number, lo: number, hi: number): number {
@@ -529,6 +535,8 @@ export interface BroomSession {
   // or one dropping for a frame, does not jump the grip to a
   // midpoint / the other wrist.
   gripHandMask: number;
+  // VR sweeping upward pitch curve (degrees added to pitch for velocity arc).
+  loopCurveDeg: number;
 }
 
 export function createBroomSession(): BroomSession {
@@ -551,6 +559,7 @@ export function createBroomSession(): BroomSession {
     pitchErrSmooth: 0,
     errSmoothReady: false,
     gripHandMask: 0,
+    loopCurveDeg: 0,
   };
 }
 
@@ -575,6 +584,7 @@ export function resetBroomSession(session: BroomSession): void {
   session.pitchErrSmooth = 0;
   session.errSmoothReady = false;
   session.gripHandMask = 0;
+  session.loopCurveDeg = 0;
 }
 
 export function captureNeutral(
@@ -820,16 +830,63 @@ export function verticalSpeedFromPitch(
   return n * cap;
 }
 
+// Integrate or decay the VR bidirectional loop-curve angle (degrees).
+// Positive curve assists inside/up loops; negative assists outside/down loops.
+export function stepPitchCurveDeg(
+  loopCurveDeg: number,
+  pitchInputDeg: number,
+  speedMps: number,
+  gripping: boolean,
+  dt: number,
+  cfg: BroomControlConfig = BROOM_CONTROL_CONFIG,
+): number {
+  const curve = isFinite(loopCurveDeg) ? loopCurveDeg : 0;
+  if (!(dt > 0)) return wrapDeg(curve);
+  const pitch = isFinite(pitchInputDeg) ? pitchInputDeg : 0;
+  const spd = Math.max(0, isFinite(speedMps) ? speedMps : 0);
+  const dz = cfg.loopCurvePitchDeadzoneDeg;
+  const absPitch = Math.abs(pitch);
+  if (gripping && absPitch > dz && spd > 2.0) {
+    const sat = Math.max(dz + 1e-6, cfg.pitchSaturateDeg);
+    const signedFrac = Math.sign(pitch) * clampNum((absPitch - dz) / (sat - dz), 0, 1);
+    const speedScale = cfg.maxSpeedMps > 0
+      ? clampNum(spd / cfg.maxSpeedMps, 0, 1)
+      : 0;
+    const rate = cfg.loopCurveMaxRateDegPerSec * signedFrac * speedScale;
+    return curve + rate * dt;
+  }
+  if (curve === 0) return 0;
+  const err = wrapDeg(-curve);
+  const f = 1 - Math.exp(-3.0 * dt);
+  const next = curve + err * f;
+  return Math.abs(wrapDeg(next)) < 1e-6 ? 0 : next;
+}
+
 // XR flight velocity: horizontal along `forward` at `speedMps`
-// (never reverse), vertical from the combined pitch command.
+// (never reverse), vertical from the combined pitch command. When
+// `curveDeg` is non-zero, maps effective pitch to a speed-preserving
+// arc (cos/sin) so loops stay sweeping; curveDeg 0 keeps the fast
+// hover-dive path via verticalSpeedFromPitch.
 export function broomFlightVelocity(
   forward: Vec3Like,
   pitchDeg: number,
   speedMps: number,
   cfg: BroomControlConfig = BROOM_CONTROL_CONFIG,
   out: Vec3Like = { x: 0, y: 0, z: 0 },
+  curveDeg = 0,
 ): Vec3Like {
   const spd = Math.max(0, isFinite(speedMps) ? speedMps : 0);
+  const curve = isFinite(curveDeg) ? curveDeg : 0;
+  if (curve !== 0 && spd > 0) {
+    const effective = (isFinite(pitchDeg) ? pitchDeg : 0) + curve;
+    const rad = effective * (Math.PI / 180);
+    const vHoriz = spd * Math.cos(rad);
+    const vVert = spd * Math.sin(rad);
+    out.x = forward.x * vHoriz;
+    out.z = forward.z * vHoriz;
+    out.y = vVert;
+    return out;
+  }
   out.x = forward.x * spd;
   out.z = forward.z * spd;
   out.y = verticalSpeedFromPitch(pitchDeg, spd, cfg);

@@ -9,25 +9,25 @@
     {
       "name": "xr-start",
       "calls": 56,
-      "triangles": 218488,
+      "triangles": 233376,
       "geometries": 24,
       "textures": 28,
       "programs": 24,
       "meshCount": 37,
-      "jsHeapMb": 189.5,
+      "jsHeapMb": 187.7,
       "speed": 0,
       "grabbed": false
     },
     {
       "name": "flying-full-speed",
       "calls": 56,
-      "triangles": 218488,
-      "geometries": 24,
+      "triangles": 233376,
+      "geometries": 25,
       "textures": 28,
       "programs": 24,
       "meshCount": 37,
-      "jsHeapMb": 167.9,
-      "speed": 13.96219253540039,
+      "jsHeapMb": 164.9,
+      "speed": 13.905655860900879,
       "grabbed": true
     }
   ],
