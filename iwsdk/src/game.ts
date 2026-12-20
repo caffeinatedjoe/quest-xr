@@ -133,7 +133,7 @@ import { buildAtmosphere } from './atmosphere.js';
 import type { AtmosphereVisual } from './atmosphere.js';
 import { buildBroom, BROOM_TIP_Z } from './broom.js';
 import { buildSnitch } from './snitch.js';
-import { createStartPanel, createBroomHud, createCaughtPanel } from './hud.js';
+import { createBroomHud, createCaughtPanel } from './hud.js';
 import {
   createBludgerAI,
   stepBludger,
@@ -457,19 +457,15 @@ export class QuidditchSystem extends createSystem({}) {
     this.sceneRef.add(this.aiPlayers.group);
 
     // Panels (meshes extracted into the unified camera-FX mesh below).
-    const startPanelMesh = createStartPanel();
-    startPanelMesh.position.set(0, 1.7, -4);
-    startPanelMesh.updateMatrix();
     this.caughtPanel = createCaughtPanel();
     this.sceneRef.add(this.caughtAnchor);
 
-    // Pass 5: camera FX unified into ONE mesh/draw (was 6 draws):
+    // Pass 5: camera FX unified into ONE mesh/draw:
     // vignette (0), snitch arrow (1), wind streaks (2, baked
-    // instances), start panel (3, world-baked), caught panel (4,
-    // anchor-matrix uniform), broom HUD (5, anchor-matrix uniform).
+    // instances), caught panel (4, anchor-matrix uniform), broom HUD
+    // (5, anchor-matrix uniform).
     {
       const vigTex = makeVignetteTexture();
-      const startTex = (startPanelMesh.material as MeshBasicMaterial).map!;
       const caughtTex = (this.caughtPanel.mesh.material as MeshBasicMaterial).map!;
       const hudTex = (this.broomHud.mesh.material as MeshBasicMaterial).map!;
       const fxUniforms: Record<string, { value: unknown }> = {
@@ -480,13 +476,11 @@ export class QuidditchSystem extends createSystem({}) {
         uArrowPos: { value: new Vector3() },
         uArrowRot: { value: 0 },
         uArrowColor: { value: new Color(0xffd777) },
-        uStartAlpha: { value: 1 },
         uCaughtAlpha: { value: 0 },
         uHudAlpha: { value: this.viewMode ? 0 : 1 },
         uCaughtMatrix: { value: this.caughtAnchor.matrixWorld },
         uHudMatrix: { value: this.hudAnchor.matrixWorld },
         uVigTex: { value: vigTex },
-        uStartTex: { value: startTex },
         uCaughtTex: { value: caughtTex },
         uHudTex: { value: hudTex },
       };
@@ -563,7 +557,6 @@ export class QuidditchSystem extends createSystem({}) {
         }
         this.cameraRef.remove(streaks);
       }
-      pushGeo(startPanelMesh.geometry, 3, startPanelMesh.matrix);
       pushGeo(this.caughtPanel.mesh.geometry, 4);
       pushGeo(this.broomHud.mesh.geometry, 5);
       const fxGeo = new BufferGeometry();
@@ -611,8 +604,6 @@ export class QuidditchSystem extends createSystem({}) {
           '    transformed = (inverse(modelMatrix) * (uHudMatrix * vec4(position, 1.0))).xyz;',
           '  } else if (aMode > 3.5) {',
           '    transformed = (inverse(modelMatrix) * (uCaughtMatrix * vec4(position, 1.0))).xyz;',
-          '  } else if (aMode > 2.5) {',
-          '    transformed = (inverse(modelMatrix) * vec4(position, 1.0)).xyz;',
           '  } else if (aMode > 1.5) {',
           '    float k = smoothstep(5.5, 13.0, uSpeed);',
           '    k *= k;',
@@ -629,13 +620,11 @@ export class QuidditchSystem extends createSystem({}) {
         ].join('\n'),
         fragmentShader: [
           'uniform sampler2D uVigTex;',
-          'uniform sampler2D uStartTex;',
           'uniform sampler2D uCaughtTex;',
           'uniform sampler2D uHudTex;',
           'uniform float uVigOpacity;',
           'uniform float uArrowAlpha;',
           'uniform vec3 uArrowColor;',
-          'uniform float uStartAlpha;',
           'uniform float uCaughtAlpha;',
           'uniform float uHudAlpha;',
           'varying vec2 vUv;',
@@ -651,10 +640,6 @@ export class QuidditchSystem extends createSystem({}) {
           '    col = vec4(uArrowColor, 1.0);',
           '  } else if (vMode < 2.5) {',
           '    col = vec4(vec3(1.0, 0.902, 0.769), vFade * 0.7 * vK);',
-          '  } else if (vMode < 3.5) {',
-          '    if (!gl_FrontFacing) discard;',
-          '    col = texture2D(uStartTex, vUv);',
-          '    col.a *= uStartAlpha;',
           '  } else if (vMode < 4.5) {',
           '    if (!gl_FrontFacing) discard;',
           '    col = texture2D(uCaughtTex, vUv);',
@@ -952,7 +937,6 @@ export class QuidditchSystem extends createSystem({}) {
           this.mobileActive = true;
           this.desktopStarted = false;
           this.desktopThrottle = 0;
-          this.fxUniforms['uStartAlpha']!.value = 0;
         }
         this.mobileTouchId = ev.pointerId;
         beginMobileTouch(this.mobileFlight, ev.clientX, ev.clientY);
@@ -1334,7 +1318,6 @@ export class QuidditchSystem extends createSystem({}) {
       this.audio.startBuzz();
       this.audio.startAmbience();
       this.audio.setActive(true);
-      this.fxUniforms['uStartAlpha']!.value = 0;
       this.roundStart = this.simTime;
       this.speedSmooth = 0;
       this.turnSmooth = 0;
@@ -1466,7 +1449,6 @@ export class QuidditchSystem extends createSystem({}) {
       const anyGrab = latchedGrab[0]! || latchedGrab[1]!;
       if (anyGrab && !this.held) {
         this.hasGrabbed = true;
-        this.fxUniforms['uStartAlpha']!.value = 0;
       }
       this.grabbingHands[0] = latchedGrab[0]!;
       this.grabbingHands[1] = latchedGrab[1]!;

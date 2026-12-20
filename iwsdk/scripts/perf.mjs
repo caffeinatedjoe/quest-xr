@@ -26,7 +26,6 @@ const BUDGETS = { drawCalls: 100, triangles: 250000, textureMemMb: 64 };
 const CANVAS_TEXTURES = [
   [2048, 768], // pitch grass (stripes/markings/baked AO+shadows)
   [512, 512], // heraldic house-banner atlas (Pass 3, 2×2 houses)
-  [1024, 640], // start panel
   [512, 256], // broom HUD
   [1024, 384], // caught panel
   [256, 256], // comfort vignette

@@ -1,27 +1,10 @@
-// hud.js — canvas-texture panels: the start/help panel in front of the
-// player, the small timer/speed HUD mounted on the broom, and the
-// "Caught in NN.N s" panel shown at the catch point. Canvas textures are
-// redrawn only when their values change (the broom HUD at most ~10 Hz).
+// hud.js — canvas-texture panels: the small timer/speed HUD mounted on
+// the broom and the "Caught in NN.N s" panel shown at the catch point.
+// Canvas textures are redrawn only when their values change (the broom
+// HUD at most ~10 Hz).
 
 import * as THREE from '@iwsdk/core';
 import type { Mesh } from '@iwsdk/core';
-
-export const START_TEXT_LINES = [
-  'Catch the golden snitch!',
-  '',
-  'Grab the broom: squeeze grip, or make a fist.',
-  'Grabbing itself is hover — a still hand does not fly.',
-  'Reach farther forward to speed up. Never backwards.',
-  'Pull back toward your body to slow to a hover.',
-  'Tip the broom left or right of the grab pose to turn.',
-  'Raise or lower the broom to climb or dive.',
-  'Trigger boosts. Let go to coast to a hover.',
-  'Catch the snitch with your hand.',
-  'Dodge the black Bludgers — a hit only knocks you about.',
-  '',
-  'Desktop: press WASD or arrows to move.',
-  'Controllers and hand tracking supported.',
-];
 
 function roundedPanel(ctx: CanvasRenderingContext2D, w: number, h: number): void {
   const r = 36;
@@ -64,24 +47,6 @@ function makePanelMesh(w: number, h: number, planeW: number, planeH: number): { 
 export function formatTime(seconds: number | null | undefined): string {
   if (seconds == null || !isFinite(seconds)) return '--.-';
   return seconds.toFixed(1);
-}
-
-// Start panel: instructions, placed by the caller in front of the player.
-export function createStartPanel(): Mesh {
-  const { ctx, texture, mesh } = makePanelMesh(1024, 640, 1.7, 1.06);
-  roundedPanel(ctx, 1024, 640);
-  ctx.fillStyle = '#ffd777';
-  ctx.textAlign = 'center';
-  ctx.font = '700 54px system-ui, sans-serif';
-  ctx.fillText('Catch the golden snitch!', 512, 92);
-  ctx.fillStyle = '#ffffff';
-  ctx.font = '500 40px system-ui, sans-serif';
-  const lines = START_TEXT_LINES.slice(2);
-  for (let i = 0; i < lines.length; i++) {
-    ctx.fillText(lines[i], 512, 160 + i * 42);
-  }
-  texture.needsUpdate = true;
-  return mesh;
 }
 
 // Broom HUD: timer, best time and speed on a small panel. Redraws only
