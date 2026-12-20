@@ -830,7 +830,8 @@ export function verticalSpeedFromPitch(
   return n * cap;
 }
 
-// Integrate or decay the VR upward loop-curve angle (degrees).
+// Integrate or decay the VR bidirectional loop-curve angle (degrees).
+// Positive curve assists inside/up loops; negative assists outside/down loops.
 export function stepPitchCurveDeg(
   loopCurveDeg: number,
   pitchInputDeg: number,
@@ -839,18 +840,19 @@ export function stepPitchCurveDeg(
   dt: number,
   cfg: BroomControlConfig = BROOM_CONTROL_CONFIG,
 ): number {
-  let curve = isFinite(loopCurveDeg) ? loopCurveDeg : 0;
+  const curve = isFinite(loopCurveDeg) ? loopCurveDeg : 0;
   if (!(dt > 0)) return wrapDeg(curve);
   const pitch = isFinite(pitchInputDeg) ? pitchInputDeg : 0;
   const spd = Math.max(0, isFinite(speedMps) ? speedMps : 0);
   const dz = cfg.loopCurvePitchDeadzoneDeg;
-  if (gripping && pitch > dz && spd > 2.0) {
+  const absPitch = Math.abs(pitch);
+  if (gripping && absPitch > dz && spd > 2.0) {
     const sat = Math.max(dz + 1e-6, cfg.pitchSaturateDeg);
-    const upFrac = clampNum((pitch - dz) / (sat - dz), 0, 1);
+    const signedFrac = Math.sign(pitch) * clampNum((absPitch - dz) / (sat - dz), 0, 1);
     const speedScale = cfg.maxSpeedMps > 0
       ? clampNum(spd / cfg.maxSpeedMps, 0, 1)
       : 0;
-    const rate = cfg.loopCurveMaxRateDegPerSec * upFrac * speedScale;
+    const rate = cfg.loopCurveMaxRateDegPerSec * signedFrac * speedScale;
     return curve + rate * dt;
   }
   if (curve === 0) return 0;
