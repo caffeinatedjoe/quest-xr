@@ -7,7 +7,16 @@
 
 import { World } from '@iwsdk/core';
 import projectOptions from 'virtual:iwsdk-project';
+import { detectDeviceMode } from './device-mode.js';
 import { QuidditchSystem } from './game.js';
+
+// Pick the device overlay right away; #hud-ui stays hidden until then.
+void detectDeviceMode()
+  .catch(() => 'desktop' as const)
+  .then((mode) => {
+    const hud = document.getElementById('hud-ui');
+    if (hud) hud.dataset.device = mode;
+  });
 
 World.create(
   document.getElementById('scene-container') as HTMLDivElement,
