@@ -30,6 +30,7 @@ const Z_EYE = 4; // emissive amber eye (slit painted in vertex color)
 const Z_CLAW = 5; // dark glossy claw / thumb hook
 const Z_MAW = 6; // inner mouth, ember glow
 const Z_SPIKE = 7; // bronze-ivory dorsal spikes + tail mace (gradient by vColor)
+const Z_LEG = 9; // leg skin: finer armoured plates than the body (see fragment)
 
 const V3 = (x: number, y: number, z: number) => new THREE.Vector3(x, y, z);
 const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
@@ -84,6 +85,7 @@ type TagOpts = {
   flexScale?: number; // scales the z-derived tail/neck flex
   tailFlex?: number; // constant tail-flex override
   neckFlex?: number; // constant neck-flex override
+  leg?: number; // leg-sway weight, stored in the (unused) aWing.z chord slot
 };
 
 // Per-vertex animation tags: aZone (material), aWing (span, side, chord,
@@ -106,6 +108,13 @@ function tag(geo: THREE.BufferGeometry, zone: number, opts: TagOpts = {}): THREE
       wingA[i * 4 + 1] = x >= 0 ? 1 : -1;
       wingA[i * 4 + 2] = opts.chord ? opts.chord(x, y, z, uv ? uv.getX(i) : 0, uv ? uv.getY(i) : 0) : 0;
       wingA[i * 4 + 3] = ax <= 2.9 ? 0 : ax <= 5.1 ? 1 : 2;
+    } else if (opts.leg) {
+      // Reuse the chord slot (aWing.z) as leg-sway weight + side in aWing.y;
+      // span (aWing.x) stays 0 so the wing block in the vertex shader skips.
+      wingA[i * 4 + 1] = x >= 0 ? 1 : -1;
+      // Negative so it can never collide with wing chord (0..1) on wing-root
+      // vertices whose span is also 0.
+      wingA[i * 4 + 2] = -opts.leg;
     }
     const tailT = clamp01((-z - 2.0) / 7.5);
     flexA[i * 4] = (opts.tailFlex ?? Math.pow(tailT, 1.25) * flexScale);
@@ -801,53 +810,246 @@ function buildWing(side: 1 | -1, parts: THREE.BufferGeometry[]): void {
 }
 
 function buildLegs(parts: THREE.BufferGeometry[]): void {
-  for (const sd of [1, -1] as const) {
-    // Hind leg (pass 2): TUCKED back along the body/tail in flight —
-    // thigh streams aft tight to the flank, foot trailing, never dangling.
-    const thigh = tubeAlong(
-      [
-        [sd * 0.70, -0.02, -2.20],
-        [sd * 1.06, -0.34, -3.45],
-        [sd * 0.86, -0.48, -5.15],
-        [sd * 0.82, -0.38, -6.25],
-      ],
-      [0.35, 0.26, 0.155, 0.115],
-      8, 3,
-    );
-    parts.push(tag(paint(thigh, skinPaint()), Z_SKIN, { flexScale: 0.35 }));
-    // Thigh muscle bulk.
-    const bulk = ellipsoid(0.42, 0.50, 0.95, sd * 0.92, -0.12, -3.15, sd * 0.3, 0.55, 0);
-    parts.push(tag(paint(bulk, skinPaint()), Z_SKIN, { flexScale: 0.35 }));
-    // Three splayed foot claws trailing back along the tail.
-    for (let i = -1; i <= 1; i++) {
-      const g = spike(
-        [sd * 0.82 + i * 0.15, -0.38, -6.25],
-        [sd * (0.30 + i * 0.20), -0.12, -1],
-        0.45 - Math.abs(i) * 0.07,
-        0.055, 5,
-      );
-      parts.push(tag(paint(g, C_CLAW), Z_CLAW, { flexScale: 0.35 }));
+  // Leg hide: charcoal dorsal -> gunmetal flank -> muted belly, darkening
+  // toward the sinewy shin/foot (distal -z). Fragment (Z_LEG) adds the
+  // finer armoured-plate field; toes get scute-ring darkening by arc length.
+  const legPaint: PaintFn = (_x, _y, z, _nx, ny, _nz) => {
+    const bellyF = clamp01((0.05 - ny) / 0.75);
+    let c = mix3(C_DORSAL, C_FLANK, clamp01((ny + 0.35) / 0.8) * 0.75);
+    c = mix3(c, C_BELLY, bellyF * bellyF * 0.65);
+    c = mix3(c, C_DARK, clamp01((-z - 4.1) / 2.2) * 0.46 * (1 - bellyF * 0.5));
+    return c;
+  };
+  const toePaint: PaintFn = (_x, _y, _z, _nx, ny, _nz, u) => {
+    let c = mix3(C_FLANK, C_BELLY, clamp01((0.1 - ny) / 0.8) * 0.7);
+    c = mix3(c, C_DARK, 0.40);
+    const ring = 0.92 + 0.08 * Math.sin(u * 30.0); // soft scute rings between toe joints
+    return [c[0] * ring, c[1] * ring, c[2] * ring];
+  };
+  // Weld duplicated corners and recompute smooth vertex normals: lofted/
+  // tubular parts arrive non-indexed (flat facets read as stacked rings on
+  // a limb). Paint/material do not depend on uv seams for these parts.
+  const smoothWeld = (geo: THREE.BufferGeometry): THREE.BufferGeometry => {
+    const src = nonIndexed(geo);
+    const posA = src.attributes.position as THREE.BufferAttribute;
+    const uvA = src.attributes.uv as THREE.BufferAttribute | undefined;
+    const seen = new Map<string, number>();
+    const positions: number[] = [];
+    const uvs: number[] = [];
+    const indices: number[] = [];
+    for (let i = 0; i < posA.count; i++) {
+      const x = posA.getX(i);
+      const y = posA.getY(i);
+      const z = posA.getZ(i);
+      const key = `${x.toFixed(4)}|${y.toFixed(4)}|${z.toFixed(4)}`;
+      let idx = seen.get(key);
+      if (idx === undefined) {
+        idx = positions.length / 3;
+        seen.set(key, idx);
+        positions.push(x, y, z);
+        uvs.push(uvA ? uvA.getX(i) : 0, uvA ? uvA.getY(i) : 0);
+      }
+      indices.push(idx);
     }
-    // Small foreleg tucked under the chest (wyvern), clawed paw forward.
+    const out = new THREE.BufferGeometry();
+    out.setAttribute('position', new THREE.BufferAttribute(new Float32Array(positions), 3));
+    out.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(uvs), 2));
+    out.setIndex(indices);
+    out.computeVertexNormals();
+    // mergeParts concatenates raw vertex arrays and ignores indices.
+    return nonIndexed(out);
+  };
+  // Curved raptor talon: bent tube along dir, hooking down/back at the tip.
+  const addTalon = (
+    start: [number, number, number],
+    dir: [number, number, number],
+    len: number,
+    baseR: number,
+    leg: number,
+  ) => {
+    const d = V3(dir[0], dir[1], dir[2]).normalize();
+    const s = V3(start[0], start[1], start[2]);
+    const mid = s.clone().addScaledVector(d, len * 0.52);
+    mid.y -= len * 0.12;
+    const tip = s.clone().addScaledVector(d, len * 0.8);
+    tip.y -= len * 0.32;
+    tip.x -= d.x * len * 0.08;
+    tip.z -= d.z * len * 0.08;
+    const g = smoothWeld(tubeAlong(
+      [[s.x, s.y, s.z], [mid.x, mid.y, mid.z], [tip.x, tip.y, tip.z]],
+      [baseR, baseR * 0.62, 0.007],
+      6, 3,
+    ));
+    const tOf = (x: number, y: number, z: number) =>
+      clamp01(((x - s.x) * d.x + (y - s.y) * d.y + (z - s.z) * d.z) / len);
+    // Matte dark bone (Z_BONE spec) rather than glossy Z_CLAW: avoids the
+    // white-blade sun streak that made talons look detached/pale.
+    parts.push(tag(
+      paint(g, gradientPaint(C_HORN_DARK, C_DARK, tOf)),
+      Z_BONE,
+      { leg, flexScale: 0.15 },
+    ));
+  };
+
+  for (const sd of [1, -1] as const) {
+    // ---- Hind leg: ONE lofted limb, hip buried inside the flank so the
+    // haunch emerges organically (no floating blob). Elliptical sections
+    // sampled along a Catmull spine: huge thigh teardrop -> knee ->
+    // pinched sinewy shin -> hock knob -> flattened metatarsus -> foot.
+    // Flight pose stays tucked/trailing: thigh down-aft, shin back-up
+    // (reverse bend at the knee), metatarsus down-aft (reverse hock).
+    const ctrl: { c: [number, number, number]; rx: number; ry: number }[] = [
+      { c: [sd * 0.34, 0.20, -1.62], rx: 0.26, ry: 0.34 }, // inside flank
+      { c: [sd * 0.58, 0.08, -2.18], rx: 0.33, ry: 0.45 }, // emerging haunch
+      { c: [sd * 0.82, -0.16, -2.92], rx: 0.36, ry: 0.52 }, // thigh apex
+      { c: [sd * 0.92, -0.36, -3.62], rx: 0.29, ry: 0.40 }, // thigh taper
+      { c: [sd * 0.90, -0.55, -4.15], rx: 0.255, ry: 0.315 }, // knee
+      { c: [sd * 0.88, -0.49, -4.58], rx: 0.17, ry: 0.20 }, // post-knee pinch
+      { c: [sd * 0.86, -0.37, -5.06], rx: 0.155, ry: 0.195 }, // sinewy shin
+      { c: [sd * 0.85, -0.335, -5.28], rx: 0.145, ry: 0.175 }, // pre-hock pinch
+      { c: [sd * 0.84, -0.33, -5.46], rx: 0.175, ry: 0.205 }, // hock knob
+      { c: [sd * 0.83, -0.48, -5.92], rx: 0.155, ry: 0.165 }, // metatarsus
+      { c: [sd * 0.82, -0.56, -6.30], rx: 0.195, ry: 0.135 }, // foot base flare
+    ];
+    const ctrlPts = ctrl.map((s) => V3(s.c[0], s.c[1], s.c[2]));
+    const sampled: Section[] = [];
+    const subSteps = (ctrl.length - 1) * 4;
+    for (let i = 0; i <= subSteps; i++) {
+      const t = i / subSteps;
+      const p = catmullPoint(ctrlPts, t, new THREE.Vector3());
+      const ft = Math.min(ctrl.length - 1, t * (ctrl.length - 1));
+      const ri = Math.floor(ft);
+      const rj = Math.min(ctrl.length - 1, ri + 1);
+      sampled.push({
+        c: [p.x, p.y, p.z],
+        rx: lerpN(ctrl[ri]!.rx, ctrl[rj]!.rx, ft - ri),
+        ry: lerpN(ctrl[ri]!.ry, ctrl[rj]!.ry, ft - ri),
+      });
+    }
+    const limb = smoothWeld(loft(sampled, 14, { keel: 0.045, bellyFlat: 0.10, capStart: true, capEnd: true }));
+    parts.push(tag(paint(limb, legPaint), Z_LEG, { leg: 1, flexScale: 0.15 }));
+
+    // Joint knobs + calf belly, mostly buried in the loft so they read as
+    // anatomy (knee / hock / gastrocnemius), never detached blobs.
+    const knee = ellipsoid(0.235, 0.27, 0.31, sd * 0.90, -0.50, -4.17, 0, -0.35, 0);
+    parts.push(tag(paint(knee, legPaint), Z_LEG, { leg: 1, flexScale: 0.15 }));
+    const calf = ellipsoid(0.17, 0.20, 0.38, sd * 0.87, -0.39, -4.85, 0, 0.25, 0);
+    parts.push(tag(paint(calf, legPaint), Z_LEG, { leg: 1, flexScale: 0.15 }));
+    const hock = ellipsoid(0.16, 0.185, 0.22, sd * 0.845, -0.335, -5.48, 0, -0.3, 0);
+    parts.push(tag(paint(hock, legPaint), Z_LEG, { leg: 1, flexScale: 0.15 }));
+
+    // Sinewy tendon cord half-buried along the outer shin.
+    const tendon = smoothWeld(tubeAlong(
+      [
+        [sd * 0.97, -0.46, -4.50],
+        [sd * 0.99, -0.38, -5.05],
+        [sd * 0.96, -0.36, -5.45],
+        [sd * 0.93, -0.48, -5.85],
+      ],
+      [0.055, 0.045, 0.04, 0.03],
+      6, 2,
+    ));
+    parts.push(tag(paint(tendon, legPaint), Z_LEG, { leg: 1, flexScale: 0.15 }));
+
+    // Stubby bronze osteoderms swept back along the haunch's top-outer edge.
+    const legSpikes: { o: [number, number, number]; d: [number, number, number]; len: number }[] = [
+      { o: [sd * 0.95, 0.12, -2.75], d: [sd * 0.30, 0.55, -1], len: 0.26 },
+      { o: [sd * 1.02, -0.12, -3.30], d: [sd * 0.28, 0.45, -1], len: 0.22 },
+      { o: [sd * 1.00, -0.34, -3.88], d: [sd * 0.25, 0.35, -1], len: 0.18 },
+    ];
+    for (const sp of legSpikes) {
+      const g = spike(sp.o, sp.d, sp.len, 0.055, 5, 0.45);
+      const dn = V3(sp.d[0], sp.d[1], sp.d[2]).normalize();
+      const tOf = (x: number, y: number, z: number) =>
+        clamp01(((x - sp.o[0]) * dn.x + (y - sp.o[1]) * dn.y + (z - sp.o[2]) * dn.z) / sp.len);
+      parts.push(tag(
+        paint(g, gradientPaint(C_SPIKE_BASE, C_SPIKE_TIP, tOf)),
+        Z_SPIKE,
+        { leg: 1, flexScale: 0.15 },
+      ));
+    }
+
+    // Foot pad + four splayed, jointed toes trailing toward the tail,
+    // each knuckle-bent (radii swell at the joints) ending in a curved talon.
+    const pad = ellipsoid(0.24, 0.12, 0.26, sd * 0.82, -0.58, -6.38, sd * 0.15, -0.2, 0);
+    parts.push(tag(paint(pad, toePaint), Z_SKIN, { leg: 1, flexScale: 0.15 }));
+    const toeSpecs = [
+      { dx: -0.17, dir: -0.42, len: 0.80 },
+      { dx: -0.06, dir: -0.14, len: 0.95 },
+      { dx: 0.07, dir: 0.16, len: 1.0 },
+      { dx: 0.18, dir: 0.44, len: 0.86 },
+    ];
+    for (const spec of toeSpecs) {
+      const bx = sd * (0.82 + spec.dx);
+      const dirX = sd * spec.dir;
+      const p0: [number, number, number] = [bx, -0.57, -6.34];
+      const p1: [number, number, number] = [bx + dirX * 0.16, -0.60, -6.34 - 0.19 * spec.len];
+      const p2: [number, number, number] = [bx + dirX * 0.30, -0.68, -6.34 - 0.38 * spec.len];
+      const p3: [number, number, number] = [bx + dirX * 0.40, -0.79, -6.34 - 0.57 * spec.len];
+      const toe = smoothWeld(tubeAlong(
+        [p0, p1, p2, p3],
+        [0.080, 0.070, 0.073, 0.060, 0.061, 0.050, 0.040],
+        7, 3,
+      ));
+      parts.push(tag(paint(toe, toePaint), Z_SKIN, { leg: 1, flexScale: 0.15 }));
+      addTalon(
+        [p3[0], p3[1] - 0.01, p3[2] - 0.02],
+        [dirX * 0.8, -0.30, -1],
+        0.44 * spec.len,
+        0.05,
+        1,
+      );
+    }
+    // Rear hallux (dewclaw toe) on the inner foot, opposing the toe fan.
+    const hx0: [number, number, number] = [sd * 0.66, -0.56, -6.30];
+    const hx1: [number, number, number] = [sd * 0.60, -0.63, -6.12];
+    const hx2: [number, number, number] = [sd * 0.58, -0.74, -5.98];
+    const hallux = smoothWeld(tubeAlong([hx0, hx1, hx2], [0.062, 0.052, 0.042], 6, 3));
+    parts.push(tag(paint(hallux, toePaint), Z_SKIN, { leg: 1, flexScale: 0.15 }));
+    addTalon(hx2, [sd * -0.15, -0.5, 1], 0.30, 0.042, 1);
+
+    // ---- Small foreleg tucked under the chest (wyvern): shoulder buried
+    // in the chest, elbow kink, wrist, then curved toes/talons forward.
     const fore = tubeAlong(
       [
-        [sd * 0.52, -0.28, 2.55],
-        [sd * 0.78, -0.70, 2.18],
-        [sd * 0.62, -0.88, 2.68],
+        [sd * 0.42, -0.05, 2.80],
+        [sd * 0.72, -0.48, 2.22],
+        [sd * 0.80, -0.74, 2.18],
+        [sd * 0.66, -0.92, 2.52],
+        [sd * 0.62, -0.96, 2.74],
       ],
-      [0.17, 0.115, 0.085],
-      7, 3,
+      [0.20, 0.145, 0.115, 0.090, 0.072],
+      8, 3,
     );
-    parts.push(tag(paint(fore, skinPaint()), Z_SKIN, { flexScale: 0.1 }));
+    parts.push(tag(paint(fore, legPaint), Z_LEG, { flexScale: 0.08 }));
+    const elbow = ellipsoid(0.13, 0.145, 0.17, sd * 0.80, -0.74, 2.18, 0, 0.3, 0);
+    parts.push(tag(paint(elbow, legPaint), Z_LEG, { flexScale: 0.08 }));
+    const forePad = ellipsoid(0.13, 0.07, 0.15, sd * 0.62, -0.97, 2.78);
+    parts.push(tag(paint(forePad, toePaint), Z_SKIN, { flexScale: 0.08 }));
     for (let i = -1; i <= 1; i++) {
-      const g = spike(
-        [sd * 0.62 + i * 0.11, -0.88, 2.68],
-        [i * 0.22, -0.25, 1],
-        0.26 - Math.abs(i) * 0.04,
-        0.04, 5,
-      );
-      parts.push(tag(paint(g, C_CLAW), Z_CLAW, { flexScale: 0.1 }));
+      const bx = sd * 0.62 + sd * i * 0.085;
+      const p1: [number, number, number] = [bx + sd * i * 0.05, -1.01, 2.98];
+      const p2: [number, number, number] = [bx + sd * i * 0.08, -1.09, 3.12];
+      const toe = smoothWeld(tubeAlong(
+        [[bx, -0.97, 2.80], p1, p2],
+        [0.055, 0.048, 0.04],
+        6, 2,
+      ));
+      parts.push(tag(paint(toe, toePaint), Z_SKIN, { flexScale: 0.08 }));
+      addTalon(p2, [sd * i * 0.35, -0.45, 1], 0.24 - Math.abs(i) * 0.03, 0.036, 0);
     }
+    // Tiny inner fore hallux.
+    const fh = tubeAlong(
+      [
+        [sd * 0.54, -0.95, 2.72],
+        [sd * 0.50, -1.02, 2.58],
+        [sd * 0.50, -1.08, 2.50],
+      ],
+      [0.042, 0.036, 0.03],
+      6, 2,
+    );
+    parts.push(tag(paint(fh, toePaint), Z_LEG, { flexScale: 0.08 }));
+    addTalon([sd * 0.50, -1.08, 2.50], [sd * -0.2, -0.5, -1], 0.18, 0.03, 0);
   }
 }
 
@@ -976,6 +1178,33 @@ void main() {
     transformed.z -= max(sin(ph - 0.85), 0.0) * span * span * 0.65 * amp;
   }
 
+  // Hind-leg trailing sway (feet only tag aWing.z via opts.leg; span==0):
+  // pivots at the hip (inside the flank, so the attachment never tears),
+  // knee and hock, each lagging the wingbeat (uTime*3.55) a little more
+  // distally, plus a distal heave weighted t^2 from the hip. Zero allocs.
+  if (chord < -0.001) {
+    float legTag = -chord;
+    float legSide = side != 0.0 ? side : (position.x >= 0.0 ? 1.0 : -1.0);
+    float legPh = uTime * 3.55;
+    float legAmp = mix(0.55, 1.0, pow(0.5 + 0.5 * sin(uTime * 0.34 + 0.7), 1.4));
+    vec3 hipP = vec3(legSide * 0.58, 0.02, -2.02);
+    float hipA = sin(legPh - 0.85) * 0.038 * legAmp * legTag;
+    transformed = rotX(transformed, hipP, hipA);
+    onormal = rotXN(onormal, hipA);
+    float beyondKnee = clamp((-position.z - 3.65) / 1.1, 0.0, 1.0);
+    beyondKnee = beyondKnee * beyondKnee * (3.0 - 2.0 * beyondKnee);
+    float kneeA = sin(legPh - 1.15) * 0.045 * legAmp * legTag;
+    transformed = mix(transformed, rotX(transformed, vec3(legSide * 0.90, -0.52, -4.15), kneeA), beyondKnee);
+    float beyondHock = clamp((-position.z - 5.25) / 1.0, 0.0, 1.0);
+    beyondHock = beyondHock * beyondHock * (3.0 - 2.0 * beyondHock);
+    float hockA = sin(legPh - 1.45) * 0.055 * legAmp * legTag;
+    transformed = mix(transformed, rotX(transformed, vec3(legSide * 0.84, -0.34, -5.45), hockA), beyondHock);
+    float tDist = clamp((-position.z - 2.05) / 4.4, 0.0, 1.0);
+    float legW = legTag * tDist * tDist;
+    transformed.y += sin(legPh - 1.05 - tDist * 0.55) * 0.055 * legW * legAmp;
+    transformed.x += sin(legPh - 1.35 - tDist * 0.5) * 0.035 * legW * legSide * legAmp;
+  }
+
   // Body heave answering the downstroke + slow breathing at the chest.
   transformed.y += sin(uTime * 3.55 - 0.5) * 0.075;
   float breath = sin(uTime * 1.7) * 0.016 * aFlex.w;
@@ -1095,6 +1324,7 @@ void main() {
   float zone = vZone;
   bool isMembrane = zone > 0.6 && zone < 1.4;
   bool isSkin = zone < 0.5;
+  bool isLeg = zone > 8.6 && zone < 9.4; // leg skin: same plates, finer scale
   bool isBone = (zone > 1.6 && zone < 2.4) || (zone > 6.6);
   bool isTeeth = zone > 2.6 && zone < 3.4;
   bool isEye = zone > 3.6 && zone < 4.4;
@@ -1111,7 +1341,8 @@ void main() {
   float mottle = vnoise(vLocalPos * 0.55) * 0.6 + vnoise(vLocalPos * 2.4) * 0.4;
   float fine = vnoise(vLocalPos * 7.0);
 
-  if (isSkin) {
+  if (isSkin || isLeg) {
+    float legF = isLeg ? 1.0 : 0.0;
     // Triplanar overlapping PLATES from local position (normal-dominant
     // plane). Size varies by region: big keeled plates on the back,
     // small scales on the head, broad transverse scutes on the belly
@@ -1125,6 +1356,8 @@ void main() {
     float cF = mix(2.4, 1.8, dorsal); // across-body plate frequency
     cF = mix(cF, 0.95, belly);
     cF = mix(cF, 5.5, headF);
+    aF = mix(aF, 5.4, legF); // limbs carry smaller armoured scales than the torso
+    cF = mix(cF, 4.4, legF);
     vec3 an = abs(normalize(vLocalNormal));
     vec3 bw = pow(an, vec3(4.0));
     bw /= max(dot(bw, vec3(1.0)), 1e-4);
@@ -1138,7 +1371,7 @@ void main() {
     float keel = sf.w;
     albedo *= 0.90 + 0.13 * dome * (1.0 - belly * 0.4);
     albedo *= 0.88 + 0.22 * sf.z; // per-plate tint variation
-    albedo *= 1.0 - seam * (0.20 - belly * 0.08); // dark seams between plates
+    albedo *= 1.0 - seam * mix(0.20 - belly * 0.08, 0.34, legF); // dark seams between plates
     albedo *= 0.86 + 0.20 * mottle;
     albedo *= 0.92 + 0.14 * fine;
     albedo += vec3(0.05, 0.035, 0.015) * keel * (1.0 - belly * 0.7); // bronze keel catch
@@ -1146,6 +1379,7 @@ void main() {
     specAmt = mix(0.04, 0.13, dome) * (1.0 - belly * 0.6) + keel * 0.08 * (1.0 - belly);
     specPow = 38.0 + 34.0 * dome + 28.0 * keel;
     bumpScale = mix(0.06, 0.02, belly) * (0.35 + 0.65 * dome);
+    bumpScale = mix(bumpScale, 0.10 * (0.35 + 0.65 * dome), legF);
     float hgt = dome * 0.6 + keel * 0.18 - seam * 0.4;
     N = perturbNormal(vWorldPos, N, hgt, bumpScale);
   } else if (isMembrane) {
