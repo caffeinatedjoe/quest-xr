@@ -3,7 +3,7 @@
 //
 // NOTE: XR broom steering/speed now lives in broom-control.ts
 // (grab-relative virtual joystick, see docs/controls.md). This
-// module keeps the shared velocity/bounds/desktop-throttle math
+// module keeps the shared velocity/bounds math
 // and the legacy point-to-steer helpers that the test harness
 // still asserts.
 //
@@ -197,30 +197,6 @@ export function speedFromPush(pushMeters: number, triggerValue: number): number 
 // range while pushing the steering hand must not release it.
 export function nextGrabLatched(wasGrabbing: boolean, intentHeld: boolean, nearHandle: boolean): boolean {
   return wasGrabbing ? !!intentHeld : !!(intentHeld && nearHandle);
-}
-
-// Desktop movement keys: the player stays stationary until one of
-// these is first pressed; mouse look alone never translates.
-export const DESKTOP_MOVEMENT_CODES = [
-  'KeyW', 'KeyS', 'KeyA', 'KeyD', 'Space',
-  'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
-];
-export function isDesktopMovementCode(code: string): boolean {
-  return DESKTOP_MOVEMENT_CODES.includes(code);
-}
-
-// Desktop throttle rate (m/s per second) while W or S is held.
-export const DESKTOP_THROTTLE_RATE = 8;
-
-// One desktop throttle step: W raises the throttle toward MAX_SPEED,
-// S lowers it toward 0, and with neither held it eases toward a hover
-// at 0. Starts at 0 — there is no auto-cruise throttle.
-export function stepDesktopThrottle(currentMps: number, upHeld: boolean, downHeld: boolean, dt: number): number {
-  const cur = isFinite(currentMps) ? clamp(currentMps, 0, MAX_SPEED) : 0;
-  const step = Math.max(0, dt || 0);
-  if (upHeld) return clamp(cur + DESKTOP_THROTTLE_RATE * step, 0, MAX_SPEED);
-  if (downHeld) return clamp(cur - DESKTOP_THROTTLE_RATE * step, 0, MAX_SPEED);
-  return smooth(cur, 0, step, SPEED_SMOOTHNESS);
 }
 
 // Exponential smoothing toward a target: current + (target-current)*(1-e^{-k dt}).

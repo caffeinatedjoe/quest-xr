@@ -54,8 +54,6 @@ import {
   flightVelocity,
   applySoftBounds,
   nextGrabLatched,
-  isDesktopMovementCode,
-  stepDesktopThrottle,
   wrapDeg,
   PITCH_RADII,
   FLIGHT_SOFT_RADII,
@@ -226,15 +224,7 @@ export class QuidditchSystem extends createSystem({}) {
   private debouncers = [createGestureDebouncer(), createGestureDebouncer()];
   private stableGesture = ['unknown', 'unknown'];
 
-  // Desktop input.
-  private keys = new Set<string>();
-  private dragging = false;
-  private lastPointer = { x: 0, y: 0 };
-  private desktopStarted = false;
-  private desktopPitchDeg = 0;
-  private desktopThrottle = 0;
-
-  // Mobile touch-to-fly state (non-XR touch devices only).
+  // Flat-page pointer flight (touch on mobile, mouse on desktop).
   private mobileFlight: MobileFlightState = createMobileFlightState();
   private mobileActive = false;
   private mobileTouchId: number | null = null;
@@ -695,7 +685,7 @@ export class QuidditchSystem extends createSystem({}) {
 
     // Start pose: pitch centre offset z=0.5 (see task: rig ~0.5 m off
     // exact centre so camera world z is not exactly 0). Stationary
-    // until the first grab (VR) or movement key (desktop).
+    // until the first grab (VR) or pointer hold (flat page).
     this.rig.position.set(0, 0, 0.5);
     this.rig.rotation.set(0, 0, 0);
     this.cameraRef.position.set(0, 1.6, 0);
@@ -808,17 +798,7 @@ export class QuidditchSystem extends createSystem({}) {
     if (this.mobileStickEl) this.mobileStickEl.style.display = 'none';
   }
 
-  private exitMobileToDesktop(): void {
-    if (!this.mobileActive) return;
-    quatForward(this.mobileFlight.quat, this.plainFwd);
-    const horiz = Math.hypot(this.plainFwd.x, this.plainFwd.z);
-    if (horiz > 1e-4) {
-      this.rig.rotation.y = Math.atan2(-this.plainFwd.x, -this.plainFwd.z);
-    }
-    this.desktopPitchDeg = Math.max(-45, Math.min(45, Math.asin(Math.max(-1, Math.min(1, this.plainFwd.y))) * (180 / Math.PI)));
-    this.cameraRef.quaternion.identity();
-    this.cameraRef.rotation.set((this.desktopPitchDeg * Math.PI) / 180, 0, 0);
-    this.mobileActive = false;
+  private endFlatPointerFlight(): void {
     this.mobileTouchId = null;
     endMobileTouch(this.mobileFlight);
     if (this.mobileStickEl) this.mobileStickEl.style.display = 'none';
@@ -827,6 +807,7 @@ export class QuidditchSystem extends createSystem({}) {
   private installDesktopInput(): void {
     const dom = this.rendererRef.domElement;
     dom.style.touchAction = 'none';
+    dom.style.userSelect = 'none';
 
     // Lightweight DOM-only virtual thumb-stick ring (zero WebGL draws).
     if (!this.viewMode && typeof document !== 'undefined') {
@@ -882,61 +863,39 @@ export class QuidditchSystem extends createSystem({}) {
       this.mobileNubEl.style.transform = `translate3d(${ox}px, ${oy}px, 0)`;
     };
 
-    const onKeyDown = (ev: KeyboardEvent): void => {
-      this.keys.add(ev.code);
-      if (isDesktopMovementCode(ev.code)) {
-        this.exitMobileToDesktop();
-        this.desktopStarted = true;
-      }
-      if (ev.code === 'Space') ev.preventDefault();
+    const isFlatPointer = (ev: PointerEvent): boolean =>
+      ev.pointerType === 'touch' || ev.pointerType === 'mouse' || ev.pointerType === 'pen';
+
+    const beginFlatPointer = (ev: PointerEvent): void => {
+      if (!isFlatPointer(ev)) return;
+      if (this.viewMode || this.world.session != null) return;
+      if (ev.target !== dom) return;
+      if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+      if (this.mobileTouchId !== null) return;
+      ev.preventDefault();
       this.audio.ensure();
+      if (!this.mobileActive) {
+        resetMobileFlight(this.mobileFlight, 0, 0);
+        this.rig.rotation.set(0, 0, 0);
+        this.cameraRef.quaternion.identity();
+        this.cameraRef.rotation.set(0, 0, 0);
+        this.mobileActive = true;
+      }
+      this.mobileTouchId = ev.pointerId;
+      beginMobileTouch(this.mobileFlight, ev.clientX, ev.clientY);
+      updateStickVisual(ev.clientX, ev.clientY, ev.clientX, ev.clientY);
+      try {
+        dom.setPointerCapture(ev.pointerId);
+      } catch {
+        /* pointer capture unavailable */
+      }
     };
-    const onKeyUp = (ev: KeyboardEvent): void => {
-      this.keys.delete(ev.code);
-    };
+
     const onPointerDown = (ev: PointerEvent): void => {
-      if (ev.pointerType === 'touch') {
-        if (this.viewMode || this.world.session != null) return;
-        if (ev.target !== dom) return;
-        if (this.mobileTouchId !== null) return;
-        ev.preventDefault();
-        this.audio.ensure();
-        if (!this.mobileActive) {
-          resetMobileFlight(
-            this.mobileFlight,
-            this.rig.rotation.y,
-            (this.desktopPitchDeg * Math.PI) / 180,
-          );
-          this.rig.rotation.set(0, 0, 0);
-          this.mobileActive = true;
-          this.desktopStarted = false;
-          this.desktopThrottle = 0;
-        }
-        this.mobileTouchId = ev.pointerId;
-        beginMobileTouch(this.mobileFlight, ev.clientX, ev.clientY);
-        updateStickVisual(ev.clientX, ev.clientY, ev.clientX, ev.clientY);
-        try {
-          dom.setPointerCapture(ev.pointerId);
-        } catch {
-          /* pointer capture unavailable */
-        }
-        return;
-      }
-      this.exitMobileToDesktop();
-      this.audio.ensure();
-      if (!this.viewMode && this.world.session == null) {
-        try {
-          dom.requestPointerLock();
-        } catch {
-          /* pointer lock unavailable */
-        }
-      }
-      this.dragging = true;
-      this.lastPointer.x = ev.clientX;
-      this.lastPointer.y = ev.clientY;
+      beginFlatPointer(ev);
     };
     const onPointerMove = (ev: PointerEvent): void => {
-      if (ev.pointerType !== 'touch' || ev.pointerId !== this.mobileTouchId) return;
+      if (ev.pointerId !== this.mobileTouchId) return;
       if (this.viewMode || this.world.session != null) return;
       moveMobileTouch(this.mobileFlight, ev.clientX, ev.clientY);
       updateStickVisual(
@@ -946,58 +905,39 @@ export class QuidditchSystem extends createSystem({}) {
         ev.clientY,
       );
     };
-    const endTouchIfMatch = (ev: PointerEvent): boolean => {
-      if (ev.pointerType !== 'touch') return false;
-      if (ev.pointerId === this.mobileTouchId) {
-        this.mobileTouchId = null;
-        endMobileTouch(this.mobileFlight);
-        if (this.mobileStickEl) this.mobileStickEl.style.display = 'none';
-      }
-      return true;
-    };
     const onPointerUp = (ev: PointerEvent): void => {
-      if (endTouchIfMatch(ev)) return;
-      this.dragging = false;
+      if (ev.pointerId !== this.mobileTouchId) return;
+      this.endFlatPointerFlight();
+      try {
+        dom.releasePointerCapture(ev.pointerId);
+      } catch {
+        /* ignore */
+      }
     };
     const onPointerCancel = (ev: PointerEvent): void => {
-      endTouchIfMatch(ev);
+      if (ev.pointerId !== this.mobileTouchId) return;
+      this.endFlatPointerFlight();
     };
-    const onMouseMove = (ev: MouseEvent): void => {
-      if (this.viewMode || this.world.session != null || this.mobileActive) return;
-      const locked = document.pointerLockElement === dom;
-      let dx = 0;
-      let dy = 0;
-      if (locked) {
-        dx = ev.movementX || 0;
-        dy = ev.movementY || 0;
-      } else if (this.dragging) {
-        dx = ev.clientX - this.lastPointer.x;
-        dy = ev.clientY - this.lastPointer.y;
-        this.lastPointer.x = ev.clientX;
-        this.lastPointer.y = ev.clientY;
-      } else {
-        return;
-      }
-      this.rig.rotation.y -= dx * 0.0022;
-      this.desktopPitchDeg = Math.max(-45, Math.min(45, this.desktopPitchDeg - dy * 0.12));
-      this.cameraRef.rotation.y = 0;
-      this.cameraRef.rotation.x = (this.desktopPitchDeg * Math.PI) / 180;
+    const onWindowBlur = (): void => {
+      if (this.mobileTouchId === null) return;
+      this.endFlatPointerFlight();
     };
-    window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('keyup', onKeyUp);
+    const onContextMenu = (ev: Event): void => {
+      ev.preventDefault();
+    };
     dom.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
     window.addEventListener('pointercancel', onPointerCancel);
-    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('blur', onWindowBlur);
+    dom.addEventListener('contextmenu', onContextMenu);
     this.cleanupFuncs.push(() => {
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('keyup', onKeyUp);
       dom.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
       window.removeEventListener('pointercancel', onPointerCancel);
-      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('blur', onWindowBlur);
+      dom.removeEventListener('contextmenu', onContextMenu);
       this.mobileStickEl?.remove();
       this.mobileStickEl = null;
       this.mobileNubEl = null;
@@ -1167,12 +1107,11 @@ export class QuidditchSystem extends createSystem({}) {
       this.broomDirSmooth.copy(this.broomDirV);
       return;
     }
-    if (!presenting) {
-      const pitchRad = (this.desktopPitchDeg * Math.PI) / 180;
+    if (!presenting && !this.mobileActive) {
       this.plainFallbackDir.x = 0;
-      this.plainFallbackDir.y = Math.sin(pitchRad);
-      this.plainFallbackDir.z = -Math.cos(pitchRad);
-    } else {
+      this.plainFallbackDir.y = 0;
+      this.plainFallbackDir.z = -1;
+    } else if (presenting) {
       yawRightToForward(this.broomSession.bodyYawDeg, this.plainFallbackDir);
     }
     broomPlacement(
@@ -1506,29 +1445,8 @@ export class QuidditchSystem extends createSystem({}) {
       pitchInput = ctl.pitchDeg;
       targetTurn = ctl.turnRateDegPerSec;
       targetSpeed = ctl.speedMps;
-    } else if (this.desktopStarted) {
-      this.heldGrip = false;
-      stepBroomSession(this.broomSession, {
-        gripping: false,
-        headYawDeg: 0,
-        flightYawDeg: 0,
-        dt,
-      }, BROOM_CONTROL_CONFIG);
-      this.updatePivotSmooth(dt);
-      this.desktopThrottle = stepDesktopThrottle(
-        this.desktopThrottle,
-        this.keys.has('KeyW'),
-        this.keys.has('KeyS'),
-        dt
-      );
-      targetSpeed = this.keys.has('Space') ? MAX_SPEED : this.desktopThrottle;
-      pitchInput = this.desktopPitchDeg;
-      if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) targetTurn -= 45;
-      if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) targetTurn += 45;
-      if (this.keys.has('ArrowUp')) pitchInput = 30;
-      if (this.keys.has('ArrowDown')) pitchInput = -30;
     } else if (!this.viewMode) {
-      // Flat-page idle (no XR, no desktop input yet): still track
+      // Flat-page idle (no XR, no pointer hold yet): still track
       // the pivot so the parked broom rests at the body, not origin.
       this.heldGrip = false;
       stepBroomSession(this.broomSession, {
@@ -1647,9 +1565,7 @@ export class QuidditchSystem extends createSystem({}) {
         }
       }
       // XR pitch is grab-relative ΔY + controller tilt (already
-      // mapped, no second deadzone, fast hover dive). Desktop
-      // mouse/keys still use flight.ts climbRate so WASD/arrow
-      // pitch is unchanged.
+      // mapped, no second deadzone, fast hover dive).
       if (presenting) {
         this.broomSession.loopCurveDeg = stepPitchCurveDeg(
           this.broomSession.loopCurveDeg,
@@ -1730,7 +1646,7 @@ export class QuidditchSystem extends createSystem({}) {
     this.atmosphere?.update(this.simTime, this.speedSmooth);
     this.fxUniforms['uTime']!.value = this.simTime;
     this.fxUniforms['uSpeed']!.value = this.speedSmooth;
-    this.audio.setActive(presenting || this.desktopStarted || this.mobileActive);
+    this.audio.setActive(presenting || this.mobileActive);
     this.audio.setSpeed(this.speedSmooth);
     this.audio.setCrowdExcitement(this.excitement);
 

@@ -69,10 +69,6 @@ check("speed never negative", F.pushSpeed(-1, 0) >= 0);
     pos.x += vel.x * dt; pos.y += vel.y * dt; pos.z += vel.z * dt;
   }
   check("velocity stays 0 for 10 s before first grab (model)", speed === 0 && turn === 0 && pos.x === 0 && pos.y === 0 && pos.z === 0, JSON.stringify(pos));
-  // desktop throttle before any key: starts at 0
-  let thr = 0;
-  for (let i = 0; i < 100; i++) thr = F.stepDesktopThrottle(thr, false, false, dt);
-  check("desktop throttle stays 0 with no keys", thr === 0);
 }
 
 // --- Grab latch ---

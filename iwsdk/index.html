@@ -6,7 +6,16 @@
     <link rel="icon" href="data:," />
     <title>VR Quidditch</title>
     <style>
-      html, body { margin: 0; height: 100%; overflow: hidden; background: #101418; color: #f2f4f6; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+      html, body {
+        margin: 0;
+        height: 100%;
+        overflow: hidden;
+        background: #101418;
+        color: #f2f4f6;
+        font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+        user-select: none;
+        -webkit-user-select: none;
+      }
       /* Hidden until src/index.ts sets data-device, so no wrong overlay flashes. */
       #hud-ui {
         position: fixed;
@@ -57,47 +66,17 @@
         pointer-events: none;
         box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
       }
-      #hud-ui[data-device="mobile"] .hint-mobile { display: block; }
-
-      #hud-ui .keys {
-        position: absolute;
-        left: 50%;
-        bottom: max(24px, env(safe-area-inset-bottom));
-        transform: translateX(-50%);
-        display: none;
-        flex-direction: column;
-        align-items: center;
-        gap: 6px;
-        pointer-events: none;
-      }
-      #hud-ui[data-device="desktop"] .keys { display: flex; }
-      #hud-ui .keys-row { display: flex; gap: 6px; }
-      #hud-ui kbd {
-        display: grid;
-        place-items: center;
-        width: 40px;
-        height: 40px;
-        border-radius: 8px;
-        border: 1px solid rgba(255, 255, 255, 0.45);
-        border-bottom-width: 3px;
-        background: rgba(16, 20, 24, 0.55);
-        color: #f2f4f6;
-        font: 600 17px/1 system-ui, -apple-system, "Segoe UI", sans-serif;
-        text-shadow: 0 1px 2px rgba(0, 0, 0, 0.8);
-        box-shadow: 0 2px 6px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.18);
-      }
-      canvas { display: block; }
+      #hud-ui[data-device="mobile"] .hint-touch,
+      #hud-ui[data-device="desktop"] .hint-pointer { display: block; }
+      canvas { display: block; touch-action: none; user-select: none; -webkit-user-select: none; }
     </style>
   </head>
   <body style="margin: 0">
     <div id="scene-container"></div>
     <div id="hud-ui">
       <button id="enter-xr" type="button">Enter VR</button>
-      <p class="hint-mobile">Hold &amp; drag anywhere to fly and steer.</p>
-      <div class="keys" aria-hidden="true">
-        <div class="keys-row"><kbd>W</kbd></div>
-        <div class="keys-row"><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd></div>
-      </div>
+      <p class="hint-mobile hint-touch">Hold &amp; drag anywhere to fly and steer.</p>
+      <p class="hint-mobile hint-pointer">Click and hold, then drag to fly and steer.</p>
     </div>
     <script type="module" src="./src/index.ts"></script>
   </body>
