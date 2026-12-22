@@ -30,9 +30,9 @@ XR (Quest controllers):
   boost. Let go to coast.
 - **Catch:** touch the Snitch with a hand/grip or the broom tip.
 
-Desktop: `W`/`S` throttle, `A`/`D` or `←`/`→` turn, `↑`/`↓` climb/dive,
-`Space` full speed, mouse (click-drag or pointer lock) to look. Mouse
-look alone never moves you.
+Desktop (and phone/tablet touch): click or hold on the canvas and drag
+to steer; release to glide to a stop. HUD buttons (Enter VR, etc.)
+still receive clicks normally.
 
 ## Bludgers
 

@@ -1,5 +1,5 @@
 // device-mode.ts — which flat-page overlay to show: VR headset browser,
-// touch phone/tablet, or desktop with keyboard + mouse.
+// touch phone/tablet, or desktop with click-and-drag pointer flight.
 
 export type DeviceMode = 'vr' | 'mobile' | 'desktop';
 

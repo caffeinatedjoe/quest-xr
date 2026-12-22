@@ -176,8 +176,9 @@ mapping** (`diveHoverSpeedMps` 11 at hover, scaling to 14 at
 full speed), not `tan()`. A modest 6 cm drop or 20° handle
 tilt already descends ~4–6 m/s; full dive at hover is −11 m/s.
 Climb, turn, headset flight frame, steer frame, forward-only,
-yaw-around-head, tip-leads, and desktop WASD/mouse are
-unchanged. `broom-control.ts` still has no three.js import.
+yaw-around-head, and tip-leads are unchanged. Flat-page
+desktop pointer flight uses `mobile-flight.ts`. `broom-control.ts`
+still has no three.js import.
 
 ## Prior art
 
@@ -350,15 +351,15 @@ right = +90°; pitch + = climb). `offset = grip − pivot`,
   `diveHoverSpeedMps` 11 at hover to `diveFullSpeedMps` 14 at
   full speed) — **no `tan()`, no second angular deadzone**.
   Full dive at hover is −11 m/s; a 6 cm drop or 20° handle
-  tilt is already ~4–6 m/s. Desktop WASD/mouse still uses
-  `flight.ts` `climbRate`. `RIG_BOUNDS.minY = 0` softly clamps
+  tilt is already ~4–6 m/s. `RIG_BOUNDS.minY = 0` softly clamps
   a fast dive onto the pitch.
 - **Release** (no grip for longer than `releaseHoldSec`): all
   targets 0; existing output smoothing
   (`SPEED_SMOOTHNESS`/`TURN_SMOOTHNESS`) coasts to hover. A
   shorter hole keeps the grab and the last local grip.
-- **Desktop** (non-XR): unchanged WASD/mouse throttle and pitch;
-  the broom rests at the pivot tilted by mouse pitch.
+- **Desktop** (non-XR): same click-and-drag pointer flight as mobile
+  (`mobile-flight.ts`); the broom follows the rider quaternion while
+  dragging and rests at the pivot when idle.
 
 ## Grab start / end (fist and squeeze)
 
